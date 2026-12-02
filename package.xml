@@ -46,5 +46,9 @@
 
   <export>
     <build_type>ament_cmake</build_type>
+    <rpp_dependencies>
+      <depend>rpp_interfaces</depend>
+      <depend>rpp_ros2</depend>
+    </rpp_dependencies>
   </export>
 </package>

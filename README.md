@@ -3,8 +3,9 @@ rpp_localization
 
 Runtime-sized state estimation through `rpp_interfaces::Estimator` and
 `rpp_interfaces::Model`. The default ROS entrypoints execute the estimator on a
-separate numerical thread. An optional navigation interface provides
-`odometry/filtered`, sensor conversion, TF, and a state projection for control.
+separate numerical thread. Configured `SignalSource` plugins supply sensor
+data. An optional navigation interface publishes `odometry/filtered`, TF, and a
+state projection for control.
 
 Composition
 -----------
@@ -58,13 +59,12 @@ Sources are grouped under `common`, `control`, and `estimation` folders;
 generated types use the usual `rpp_ros_interfaces::msg`, `srv`, and `action`
 namespaces. Control consumers now use that package as well.
 
-The generic adapter exposes:
+Measurements enter through `SignalSource` plugins; the node schedules
+prediction internally. The generic adapter exposes:
 
 | Topic/service | Type and meaning |
 | --- | --- |
 | `~/layout` | `EstimatorLayout`, transient: revision, state/input/observation fields, and stable resource interface orders |
-| `~/measurement` | `EstimatorMeasurement`: port index, values, full tangent covariance, acquisition timestamp and layout revision |
-| `~/prediction` | `EstimatorPrediction`: explicit end time, duration, input slew interval, inputs and discrete Q |
 | `~/input` | `EstimatorInput`: latest prepared input and its acquisition/slew times |
 | `~/estimate` | `EstimatorEstimate`: state and row-major tangent covariance in declared estimator order |
 | `~/state` | `NumericSample`, grouped by resource; exact value order is advertised in `layout.state_interfaces` |
@@ -75,8 +75,10 @@ The generic adapter exposes:
 RPP slot-management services remain available through `rpp_ros2`. Resource
 interface names keep their field order and meaning throughout the node's
 lifetime; incompatible redefinitions fail during preparation. Use the current
-layout revision on ingress. Future timestamps and invalid shapes are rejected.
-Process covariance supplied to `~/prediction` is already discretized.
+layout revision on ingress. Invalid shapes are rejected. Future measurements
+keep their original timestamps and wait in the bounded ingress queue until the
+regular node update reaches that time. Prediction and input timestamps must not
+be in the future.
 `process_noise_density` is multiplied by elapsed seconds for automatic prediction.
 
 Navigation interface
@@ -89,21 +91,45 @@ Pose fields declare the world and body frames; velocity/acceleration fields use
 the body frame. The supplied model examples use `map`, `base_link`, and resource
 `base`. Set model and measurement metadata together in the RPP workspace.
 
-The interface converts `odometry/input`, `pose/input`, `twist/input`, and
-`imu/data` into configured observation ports. Topic names and selected axes are
-startup parameters; an empty input topic disables its subscription. It handles
-partial invalid samples, covariance cross terms, frame/lever-arm transforms,
-optional gravity removal, relative/differential poses, and planar constraints.
-Off-center IMU acceleration waits for angular-acceleration history. Differential
-pose covariance uses independent successive pose uncertainty divided by dt².
-`set_pose` topic/service resets the navigation posterior and preprocessing history.
+Frame names are used directly: the model, observation layouts and sensor sources
+must agree. Launch resolves namespaced frames before passing them into the
+configuration. The ROS node supplies its namespace when building the script;
+parameter files use `rpp_common.parameter_helpers.append_namespace()`. Odometry,
+acceleration, TF and pose resets use the model's frames.
 
-`navigation.odometry_axes` and `navigation.imu_axes` select fifteen-coordinate
-sensor masks independently; masks follow sensor-frame rotation into the model's
-frames. Each sensor has a configurable `navigation.<sensor>_queue_size`.
-The adapter retains up to `queue_capacity` sensor messages without copying their
-payloads. On each publication tick, it converts ready messages in timestamp order;
-future timestamps wait for the ROS clock. Reset and reconfiguration clear this queue.
+`slot_manager_logger_name` selects the logger for component lifecycle messages,
+including nested components and later slot operations. Its executable defaults
+are `ekf_SM` for `ekf_node`, `ukf_SM` for `ukf_node` and `estimator_SM` otherwise.
+
+Sensor subscriptions belong to concrete plugins in `rpp_ros2`, rather than this
+navigation interface. The `navigation_estimation` workspace loads
+`RosOdometryMeasurementSource`, `RosPoseWithCovarianceStampedMeasurementSource`,
+`RosTwistWithCovarianceStampedMeasurementSource`, and `RosImuMeasurementSource` into its
+`signal_source` list slot. They work with navigation output disabled too.
+Localization matches each source's advertised fields, units, coordinate kinds,
+and frames to an estimator port, then prepares value and tangent-covariance routes.
+
+Configure topics with `measurement_sources.<sensor>.topic`; an empty topic
+creates no sensor subscription. Each sensor also has `axes` (fifteen flags) and
+`queue_size` settings. The coordinate order is x/y/z, roll/pitch/yaw, linear
+velocity x/y/z, angular velocity x/y/z, and acceleration x/y/z. Shared source
+resource/world/body metadata lives under `measurement_sources`. These fields
+must match the model and estimator observations in the RPP workspace.
+
+Odometry pose/twist and IMU orientation/angular-velocity/acceleration are separate
+logical source components. Channels with the same decoding configuration share
+one ROS subscription. Each advertises a fixed layout: a sample must contain all
+of that channel's selected coordinates. Missing IMU orientation does not discard
+valid gyro or acceleration channels. The adapters retain covariance cross terms,
+TF/lever-arm correction, relative/differential poses, optional gravity removal,
+and planar constraints. Off-center IMU acceleration waits for gyro history.
+
+Conversion runs on the shared ROS executor. Native reads return retained views
+of prepared bounded storage; full queues or retained slots do not cause growth.
+Localization reads sources on its ROS executor and sorts their numeric samples
+by acquisition time before handing them to the numerical worker. Future samples
+wait in that same queue until due, without per-source timers. `set_pose`, reset,
+and backward clock jumps discard queued samples and reset preprocessing history.
 Publication follows the ROS clock, including bag playback speed. With automatic
 prediction disabled, a positive `sensor_timeout` enables prediction during gaps;
 zero disables that fallback.

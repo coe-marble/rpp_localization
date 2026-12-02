@@ -23,11 +23,15 @@ estimator_script:
     navigation.publish_control_state: true
     navigation.control_state_dimensions: 2
     navigation.permit_corrected_publication: false
-    navigation.odometry_topic: odometry/input
-    navigation.pose_topic: pose/input
-    navigation.twist_topic: twist/input
-    navigation.imu_topic: imu/data
-    navigation.imu_world_frame: map
-    navigation.remove_gravity: false
+    measurement_sources.resource: base
+    measurement_sources.world_frame: map
+    measurement_sources.body_frame: base_link
+    measurement_sources.two_d_mode: false
+    measurement_sources.odometry.topic: odometry/input
+    measurement_sources.pose.topic: pose/input
+    measurement_sources.twist.topic: twist/input
+    measurement_sources.imu.topic: imu/data
+    measurement_sources.imu.imu_world_frame: map
+    measurement_sources.imu.remove_gravity: false
     navigation.use_control: false
     navigation.dynamic_process_noise: false

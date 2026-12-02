@@ -90,6 +90,9 @@ sorting storage, and checkpoints are prepared before execution.
 `replay_execution=worker` instead repairs the estimate inline. Reset, disable,
 and lifecycle operations cancel pending work while execution is paused.
 `history_capacity=0` disables replay in either mode.
+Late measurements then correct the current posterior without another prediction
+or moving filter time backwards, matching robot_localization with smoothing off.
+The late-measurement counter includes these corrections even with replay disabled.
 
 ## Reading the metrics
 

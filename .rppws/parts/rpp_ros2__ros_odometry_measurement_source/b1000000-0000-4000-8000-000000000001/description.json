@@ -1,0 +1,10 @@
+{
+  "Id": "b1000000-0000-4000-8000-000000000001",
+  "Name": "OdometryPose",
+  "PluginType": "rpp_interfaces::SignalSource",
+  "PluginName": "rpp_ros2::RosOdometryMeasurementSource",
+  "Library": "rpp_ros2",
+  "SubcomponentSpec": {},
+  "Subcomponents": {},
+  "ParentComponentInfo": null
+}

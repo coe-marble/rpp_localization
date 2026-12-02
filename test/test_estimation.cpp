@@ -355,7 +355,88 @@ TEST(Estimation, StateProjectionMatchesGeneralUpdatesWithCorrelationsAndAngles)
   }
 }
 
+template<bool CollectMetrics>
+void check_late_corrections_update_the_current_posterior()
+{
+  for (const int variant : {0, 1, 2}) {
+    SCOPED_TRACE(variant);
+    LinearProcess model(2);
+    e::StateSubsetObservation observation(model.state_space(), {0});
+    const std::vector<e::ObservationBinding> bindings{{&observation, 3.0}};
+    e::ExecutionMetrics counts, reference_counts;
+    const auto make_filter = [&](e::ExecutionMetrics& metrics) -> std::unique_ptr<e::GaussianFilter> {
+      if (variant == 0) {return std::make_unique<e::EkfImplementation<CollectMetrics>>(model, bindings, &metrics);}
+      e::UkfOptions options;
+      options.alpha = 1.0;
+      options.correction = variant == 1 ? e::UkfCorrection::legacy : e::UkfCorrection::innovation;
+      return std::make_unique<e::UkfImplementation<CollectMetrics>>(model, bindings, options, &metrics);
+    };
+    auto filter = make_filter(counts);
+    auto reference = make_filter(reference_counts);
+    const e::Vector initial = e::Vector::Zero(2), empty;
+    const e::Vector first = e::Vector::Constant(1, 0.2), late = e::Vector::Constant(1, 0.4);
+    const e::Vector at_zero = e::Vector::Constant(1, 0.6), outlier = e::Vector::Constant(1, 1e6);
+    const e::Matrix p = e::Matrix::Identity(2, 2), q = 0.1 * p;
+    const e::Matrix r = e::Matrix::Constant(1, 1, 0.5), invalid_r = -r;
+    ASSERT_EQ(filter->initialize(initial, p, 10), e::Status::ok);
+    ASSERT_EQ(reference->initialize(initial, p, 10), e::Status::ok);
+    ASSERT_EQ(filter->predict(empty, q, 20, 10), e::Status::ok);
+    ASSERT_EQ(reference->predict(empty, q, 20, 10), e::Status::ok);
+    // RL without replay corrects the current posterior without another predict.
+    ASSERT_EQ(reference->correct(0, first, r, empty, 20), e::Status::ok);
+    ASSERT_EQ(reference->correct(0, late, r, empty, 20), e::Status::ok);
+    ASSERT_EQ(reference->correct(0, at_zero, r, empty, 20), e::Status::ok);
+    std::array<e::Status, 7> results;
+    {
+      NoAllocations guard;
+      results[0] = filter->correct(0, first, r, empty, 20);
+      results[1] = filter->correct(0, late, r, empty, 10);
+      results[2] = filter->correct(0, at_zero, r, empty, 0);
+      results[3] = filter->correct(0, outlier, r, empty, 9);
+      results[4] = filter->correct(0, late, r, empty, 21);
+      results[5] = filter->correct(0, late, invalid_r, empty, 9);
+      results[6] = filter->predict(empty, q, 19, 0);
+    }
+    EXPECT_EQ(allocations, 0u);
+    EXPECT_EQ(results[0], e::Status::ok);
+    EXPECT_EQ(results[1], e::Status::ok);
+    EXPECT_EQ(results[2], e::Status::ok);
+    EXPECT_EQ(results[3], e::Status::gated);
+    EXPECT_EQ(results[4], e::Status::invalid_input);
+    EXPECT_EQ(results[5], e::Status::invalid_input);
+    EXPECT_EQ(results[6], e::Status::stale_input);
+    EXPECT_EQ(filter->time(), 20u);
+    EXPECT_TRUE(filter->state().isApprox(reference->state(), 1e-12));
+    EXPECT_TRUE(filter->covariance().isApprox(reference->covariance(), 1e-12));
+    ASSERT_EQ(reference->predict(empty, q, 30, 10), e::Status::ok);
+    e::Status prediction;
+    {
+      NoAllocations guard;
+      prediction = filter->predict(empty, q, 30, 10);
+    }
+    EXPECT_EQ(allocations, 0u);
+    EXPECT_EQ(prediction, e::Status::ok);
+    EXPECT_EQ(filter->time(), 30u);
+    EXPECT_TRUE(filter->state().isApprox(reference->state(), 1e-12));
+    EXPECT_TRUE(filter->covariance().isApprox(reference->covariance(), 1e-12));
+    if constexpr (CollectMetrics) {
+      EXPECT_EQ(counts.late_measurements, 3u);  // Two fused, one gated; malformed input is excluded.
+      EXPECT_EQ(counts.core_corrections, 6u);
+      EXPECT_EQ(counts.projected_corrections, 4u);
+      EXPECT_EQ(counts.core_predictions, 3u);
+      EXPECT_EQ(counts.replay_attempts, 0u);
+      EXPECT_EQ(reference_counts.late_measurements, 0u);
+    }
+  }
+}
+
+TEST(Estimation, LateCorrectionsUseTheCurrentPosteriorWithoutAllocatingOrRewindingTime)
+{check_late_corrections_update_the_current_posterior<false>();}
+
 #if defined(RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS) && RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS
+TEST(EstimationBenchmark, CountsLateCorrectionsWithoutReplayOrDoubleCountingOnTimeUpdates)
+{check_late_corrections_update_the_current_posterior<true>();}
+
 TEST(EstimationBenchmark, InternalCountersIncludeFailedAndSuccessfulReplayWithoutAllocating)
 {
   LinearProcess model(2);
@@ -515,7 +596,7 @@ TEST(Estimation, RejectionAndModelFailurePreserveTheWholeEstimate)
   EXPECT_EQ(filter.correct(0, e::Vector::Constant(1, 1e6),
       e::Matrix::Identity(1, 1), empty, 10), e::Status::gated);
   EXPECT_EQ(filter.correct(0, e::Vector::Zero(1),
-      e::Matrix::Identity(1, 1), empty, 9), e::Status::stale_input);
+      e::Matrix::Identity(1, 1), empty, 11), e::Status::invalid_input);
   EXPECT_EQ(filter.predict(empty, p, 20, 9), e::Status::invalid_input);
   model.a *= 2.0;
   model.fail_linearization = true;

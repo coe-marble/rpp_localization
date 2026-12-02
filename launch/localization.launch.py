@@ -25,6 +25,7 @@ def generate_launch_description():
                 "configuration": LaunchConfiguration("configuration"),
                 "rpp_workspace": LaunchConfiguration("rpp_workspace"),
                 "navigation.two_d_mode": ParameterValue(LaunchConfiguration("two_d_mode"), value_type=bool),
+                "measurement_sources.two_d_mode": ParameterValue(LaunchConfiguration("two_d_mode"), value_type=bool),
                 "navigation.use_control": ParameterValue(LaunchConfiguration("use_control"), value_type=bool),
             }],
         ),

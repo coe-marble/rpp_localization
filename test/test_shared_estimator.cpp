@@ -314,7 +314,14 @@ TEST(SharedEstimator, RosReplayModeDoesNotConstructAReplicaWhenHistoryIsDisabled
     auto r = covariance(15, 0.1), empty = values(0);
     ASSERT_EQ(script.initialize(initial, p, 0), c::CODE_OK);
     ASSERT_EQ(script.predict(empty, q, 20, 20, 0), c::CODE_OK);
-    EXPECT_EQ(script.correct(0, initial, r, 10), c::CODE_STALE_INPUT);
+    auto measurement = values(15);
+    measurement[0] = 0.1;
+    ASSERT_EQ(script.correct(0, measurement, r, 10), c::CODE_OK);
+    auto [state, posterior_covariance, time, code] = script.estimate();
+    ASSERT_EQ(code, c::CODE_OK);
+    EXPECT_GT(state[0], 0.0);
+    EXPECT_LT(posterior_covariance[0], p[0]);
+    EXPECT_EQ(time, 20u);
     EXPECT_EQ(replay.phase(), e::AsyncReplay::Phase::Idle);
     EXPECT_FALSE(replay.adopt()); EXPECT_FALSE(replay.metrics().has_value());
     ASSERT_TRUE(script.deactivate()); ASSERT_TRUE(runtime.cleanup().success);

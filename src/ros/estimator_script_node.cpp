@@ -53,7 +53,11 @@ EstimatorScriptNode::EstimatorScriptNode(const rclcpp::NodeOptions& options, Est
   estimate_publisher_ = create_publisher<Estimate>("~/estimate", rclcpp::QoS(10));
   state_publisher_ = create_publisher<messages::NumericSample>("~/state", rclcpp::QoS(10));
   status_publisher_ = create_publisher<messages::EstimatorStatus>("~/status", rclcpp::QoS(1).transient_local());
+  adapter_runtime_ = rpp_ros2::bind_adapter_runtime(*this,
+    h::parameter<std::string>(*this, "adapter_runtime_group", "default"));
+  pending_measurements_.reserve(queue_capacity_);
   build_runtime(); prepare();
+  prepare_measurement_sources(activate_on_start_);
   if (h::parameter(*this, "expose_navigation_topics", defaults_.expose_navigation)) {navigation_ = std::make_unique<NavigationInterface>(*this);}
   rpp_ros2::SlotManagerRosCallbacks callbacks;
   callbacks.before_access = [this] {enter_management();};
@@ -65,22 +69,6 @@ EstimatorScriptNode::EstimatorScriptNode(const rclcpp::NodeOptions& options, Est
   callbacks.after_success = [this](const auto& operation) {slot_changed(operation); return rpp::CallbackResult{};};
   slots_ = std::make_unique<rpp_ros2::SlotManagerRos<rpp::ConcurrentScriptRuntime>>(
     *this, *runtime_, rpp_ros2::SlotManagerRosOptions{}, std::move(callbacks));
-  measurement_subscription_ = create_subscription<messages::EstimatorMeasurement>("~/measurement", rclcpp::QoS(100),
-    [this](messages::EstimatorMeasurement::ConstSharedPtr message) {
-      const auto stamp = h::timestamp(message->stamp); const auto current = now().nanoseconds();
-      if (!stamp || current < 0 || *stamp > static_cast<std::uint64_t>(current) || message->layout_revision != revision_) {
-        status(c::CODE_INVALID_INPUT, "Invalid measurement time or layout revision"); return;
-      }
-      status(submit_measurement(message->measurement_index, message->values, message->covariance, *stamp));
-    });
-  prediction_subscription_ = create_subscription<messages::EstimatorPrediction>("~/prediction", rclcpp::QoS(100),
-    [this](messages::EstimatorPrediction::ConstSharedPtr message) {
-      const auto stamp = h::timestamp(message->stamp); const auto current = now().nanoseconds();
-      if (!stamp || current < 0 || *stamp > static_cast<std::uint64_t>(current) || message->layout_revision != revision_) {
-        status(c::CODE_INVALID_INPUT, "Invalid prediction time or layout revision"); return;
-      }
-      status(submit_prediction(message->inputs, message->process_covariance, *stamp, message->dt_ns, message->input_dt_ns));
-    });
   input_subscription_ = create_subscription<messages::EstimatorInput>("~/input", rclcpp::QoS(10),
     [this](messages::EstimatorInput::ConstSharedPtr message) {
       const auto stamp = h::timestamp(message->stamp); const auto current = now().nanoseconds();
@@ -100,6 +88,7 @@ EstimatorScriptNode::EstimatorScriptNode(const rclcpp::NodeOptions& options, Est
       if (request->data != enabled_ || request->data != active) {cancel_replay();}
       const bool accepted = request->data ? (active || script_->activate()) : script_->deactivate();
       if (accepted) {enabled_ = request->data;}
+      if (accepted) {reset_measurement_sources();}
       response->success = accepted; response->message = accepted ? "Estimator execution updated" : "Lifecycle operation failed";
       status(accepted ? c::CODE_OK : c::CODE_NOT_READY);
     });
@@ -123,10 +112,8 @@ EstimatorScriptNode::EstimatorScriptNode(const rclcpp::NodeOptions& options, Est
         }
       });
   }
-  timer_ = rclcpp::GenericTimer<rclcpp::VoidCallbackType>::make_shared(
-    get_clock(), std::chrono::nanoseconds(static_cast<std::int64_t>(1e9 / publish_frequency)),
-    [this] {tick();}, get_node_base_interface()->get_context());
-  get_node_timers_interface()->add_timer(timer_, nullptr);
+  const auto publish_period = std::chrono::nanoseconds(static_cast<std::int64_t>(1e9 / publish_frequency));
+  timer_ = create_timer(publish_period, [this] {tick();});
   if (replay_on_ros_) {replay_timer_ = create_wall_timer(worker_period_, [this] {run_replay();});}
   status(c::CODE_OK);
   worker_ = std::thread([this] {run_worker();});
@@ -174,9 +161,11 @@ void EstimatorScriptNode::build_runtime()
   data_manager_ = std::make_unique<rpp::RppDataManager>(rpp::RPP_HOME,
     workspace.empty() ? ament_index_cpp::get_package_share_path(library).string() : workspace);
   rpp::ConcurrentComponentRuntimeBuilder builder(*data_manager_, rpp::ClockOptions{}, true);
+  builder.set_slot_manager_logger_name(h::parameter<std::string>(
+    *this, "slot_manager_logger_name", defaults_.slot_manager_logger_name));
   runtime_ = std::make_unique<rpp::ConcurrentScriptRuntime>(builder.build_script({
     rpp::LibraryScript{library, name}, configuration.empty() ? std::nullopt :
-      std::optional<std::string>{configuration}, std::nullopt}));
+      std::optional<std::string>{configuration}, std::nullopt, std::string(get_namespace())}));
   if (!runtime_->get_context().is_native_subcomponent("estimator")) {
     throw std::invalid_argument("The numeric worker requires a native estimator; RPC belongs outside the hot path");
   }
@@ -216,6 +205,7 @@ void EstimatorScriptNode::prepare()
   q_.resize(square); input_.resize(script_->input_layout().size()); prediction_input_.resize(input_.size());
   for (std::size_t index = 0; index < input_.size(); ++index) {input_[index] = 0.0;}
   input_ready_ = input_.empty(); input_time_ = input_dt_ = 0;
+  pending_measurements_.clear();
   ports_.clear(); ports_.reserve(script_->measurement_layouts().size());
   messages::EstimatorLayout description;
   description.revision = ++revision_; description.state = h::describe(state); description.inputs = h::describe(script_->input_layout());
@@ -272,6 +262,7 @@ void EstimatorScriptNode::prepare()
   for (std::size_t index = 0; index < initial_state_.size(); ++index) {worker_estimate_.state[index] = initial_state_[index];}
   for (std::size_t index = 0; index < initial_covariance_.size(); ++index) {worker_estimate_.covariance[index] = initial_covariance_[index];}
   layout_publisher_->publish(description);
+  measurement_sources_dirty_ = true;
   if (navigation_) {navigation_->accept_layout();}
 }
 
@@ -323,12 +314,18 @@ std::uint8_t EstimatorScriptNode::enqueue(EventKind kind, std::uint32_t index,
   std::copy(covariance.begin(), covariance.end(), event->covariance.begin());
   event->kind = kind; event->index = index; event->epoch = epoch_; event->time = time;
   event->dt = dt; event->input_dt = input_dt; event->width = values.size(); event->square = covariance.size();
-  event->enqueued_ns = benchmark_.enabled() ? BenchmarkTiming::wall_now() : 0;
+  commit_event(*event);
+  return c::CODE_OK;
+}
+
+void EstimatorScriptNode::commit_event(Event& event)
+{
+  event.enqueued_ns = benchmark_.enabled() ? BenchmarkTiming::wall_now() : 0;
   {
     std::lock_guard<std::mutex> lock(wake_mutex_);
     incoming_.commit();
   }
-  wake_.notify_one(); return c::CODE_OK;
+  wake_.notify_one();
 }
 
 std::uint8_t EstimatorScriptNode::submit_measurement(std::uint32_t index,
@@ -336,9 +333,10 @@ std::uint8_t EstimatorScriptNode::submit_measurement(std::uint32_t index,
 {
   if (!configured_ || !enabled_) {return c::CODE_NOT_READY;}
   const auto now_ns = now().nanoseconds();
-  if (now_ns < 0 || time > static_cast<std::uint64_t>(now_ns)) {return c::CODE_INVALID_INPUT;}
+  if (now_ns < 0) {return c::CODE_INVALID_INPUT;}
   if (index >= ports_.size() || values.size() != ports_[index].values.size() ||
     covariance.size() != ports_[index].covariance.size() || !script_->measurement_layouts()[index].valid_row(values)) {return c::CODE_INVALID_INPUT;}
+  if (time > static_cast<std::uint64_t>(now_ns)) {return retain_future_measurement(index, values, covariance, time);}
   if (!initialized_) {
     ManagementPause pause(*this);
     if (!script_->is_active()) {return c::CODE_NOT_READY;}
@@ -604,6 +602,7 @@ void EstimatorScriptNode::reset(const rpp_ros_interfaces::srv::ResetEstimate::Re
     for (std::size_t index = 0; index < reset_state_.size(); ++index) {worker_estimate_.state[index] = reset_state_[index];}
     for (std::size_t index = 0; index < reset_covariance_.size(); ++index) {worker_estimate_.covariance[index] = reset_covariance_[index];}
     if (request.activate) {capture_estimate(response.status, false);}
+    reset_measurement_sources();
     if (navigation_) {navigation_->reset();}
   }
   status(response.status);
@@ -611,6 +610,7 @@ void EstimatorScriptNode::reset(const rpp_ros_interfaces::srv::ResetEstimate::Re
 
 void EstimatorScriptNode::slot_changed(const rpp_ros2::SlotOperation& operation)
 {
+  if (operation.slot == "signal_source") {measurement_sources_dirty_ = true; return;}
   using Kind = rpp_ros2::SlotOperation::Kind;
   if (operation.kind == Kind::Configure || operation.kind == Kind::Reload || operation.kind == Kind::Switch) {
     configured_ = false; routes_dirty_ = true;
@@ -624,6 +624,11 @@ void EstimatorScriptNode::slot_changed(const rpp_ros2::SlotOperation& operation)
 
 void EstimatorScriptNode::before_slot_operation(const rpp_ros2::SlotOperation& operation)
 {
+  if (operation.slot == "signal_source") {
+    measurement_sources_dirty_ = true;
+    clear_source_measurements();
+    return;
+  }
   cancel_replay();
   if (operation.kind == rpp_ros2::SlotOperation::Kind::Reload && operation.slot == "estimator") {
     const auto& target = runtime_->get_context().get_subcomponent_context("estimator", operation.target);
@@ -676,10 +681,12 @@ void EstimatorScriptNode::tick()
       for (std::size_t index = 0; index < initial_covariance_.size(); ++index) {worker_estimate_.covariance[index] = initial_covariance_[index];}
       epoch_start_ = time;
       incoming_.reset(); outgoing_.reset(); ++epoch_;
+      reset_measurement_sources();
       if (navigation_) {navigation_->reset();}
     }
     previous_now_ = time;
-    if (navigation_) {navigation_->process_measurements(time);}
+    if (measurement_sources_dirty_) {prepare_measurement_sources();}
+    poll_measurements();
     publish_estimate(); status(worker_status_.load(std::memory_order_acquire));
   } catch (const std::exception& error) {
     ManagementPause pause(*this); configured_ = false; status(c::CODE_NOT_READY, error.what());

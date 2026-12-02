@@ -73,6 +73,9 @@ public:
     if (status != Status::ok) {
       return status;
     }
+    if constexpr (CollectMetrics) {
+      if (time < time_) {++metrics_->late_measurements;}
+    }
     if (work.projection.empty()) {
       if (!evaluate([&] {
           return work.binding.model->observe(state_, input, time_, input_dt, work.predicted) &&

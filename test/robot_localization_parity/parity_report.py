@@ -123,6 +123,7 @@ def _execution_table(results: list[dict]) -> str:
                      f"| {counts['replay_stale_corrections']:,} | {counts['replay_pending']} |")
     lines += ["", "Core counts aggregate both physical estimator instances in ROS replay mode, including live work, "
               "catch-up and attempted calls inside historical replay, including gated or failed work. "
+              "Late samples include valid corrections applied to the current posterior when replay is disabled. "
               "Replayed predictions include split intervals; replayed corrections exclude the newly arrived sample. "
               "Tail length counts retained events after the insertion point; rollback span reaches the restored checkpoint. "
               "Failed replay work remains counted after the posterior is restored. "

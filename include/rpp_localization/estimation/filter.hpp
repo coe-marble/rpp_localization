@@ -52,6 +52,8 @@ public:
 
   virtual Status predict(VectorIn input, MatrixIn process_covariance, TimeNs time,
     TimeNs dt, TimeNs input_dt = 0) = 0;
+  // Late data corrects the current posterior without moving its time backwards.
+  // Owners requiring historical correction must restore/replay before this call.
   virtual Status correct(std::size_t observation, VectorIn measurement, MatrixIn covariance,
     VectorIn input, TimeNs time, TimeNs input_dt = 0) = 0;
 
@@ -182,10 +184,9 @@ protected:
     if (!initialized_) {
       return Status::not_initialized;
     }
-    if (time < time_) {
-      return Status::stale_input;
-    }
-    if (time != time_ || measurement.size() != size || !measurement.allFinite() ||
+    // Corrections update the current posterior. Replay owners restore history
+    // before calling the core; without replay, late data is fused at time_.
+    if (time > time_ || measurement.size() != size || !measurement.allFinite() ||
       input.size() != input_size || !input.allFinite() ||
       !covariance_values(r, size))
     {

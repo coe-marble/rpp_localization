@@ -103,6 +103,7 @@ TEST_F(EstimatorNodeTest, WorkerPublishesNavigationAndControlProjectionAndAccept
     {"configuration", std::string("ekf")},
     {"expose_navigation_topics", true},
     {"navigation.publish_control_state", true},
+    {"measurement_sources.odometry.topic", std::string("custom_odometry")},
     {"predict_to_current_time", false},
     {"frequency", 100.0}, {"publish_frequency", 100.0}});
   auto estimator = std::make_shared<rpp_localization::EstimatorScriptNode>(options);
@@ -120,7 +121,7 @@ TEST_F(EstimatorNodeTest, WorkerPublishesNavigationAndControlProjectionAndAccept
   auto layout_subscription = peer->create_subscription<rpp_ros_interfaces::msg::NumericInterface>(
     "/estimator_script/navigation/layout", rclcpp::QoS(1).transient_local(),
     [&](rpp_ros_interfaces::msg::NumericInterface::ConstSharedPtr value) {layout = *value;});
-  auto publisher = peer->create_publisher<nav_msgs::msg::Odometry>("odometry/input", 10);
+  auto publisher = peer->create_publisher<nav_msgs::msg::Odometry>("custom_odometry", 10);
   const auto spin_until = [&](const std::function<bool()>& ready, const std::function<void()>& send) {
     const auto end = std::chrono::steady_clock::now() + 10s;
     while (!ready() && std::chrono::steady_clock::now() < end) {
@@ -129,7 +130,8 @@ TEST_F(EstimatorNodeTest, WorkerPublishesNavigationAndControlProjectionAndAccept
     return ready();
   };
   nav_msgs::msg::Odometry measurement;
-  measurement.header.frame_id = "map"; measurement.child_frame_id = "base_link";
+  measurement.header.frame_id = "map";
+  measurement.child_frame_id = "base_link";
   measurement.pose.pose.position.x = 2.0; measurement.pose.pose.position.y = -1.0;
   measurement.pose.pose.orientation.w = 1.0;
   for (std::size_t axis = 0; axis < 6; ++axis) {
@@ -141,6 +143,7 @@ TEST_F(EstimatorNodeTest, WorkerPublishesNavigationAndControlProjectionAndAccept
   }));
   EXPECT_EQ(odometry->header.frame_id, "map");
   EXPECT_EQ(odometry->child_frame_id, "base_link");
+  EXPECT_EQ(publisher->get_subscription_count(), 1u);  // Pose/twist channels share ingress.
   EXPECT_NEAR(odometry->pose.pose.position.x, 2.0, 1e-8);
   EXPECT_NEAR(odometry->pose.pose.position.y, -1.0, 1e-8);
   ASSERT_EQ(projection->values.size(), 6u);
@@ -149,6 +152,8 @@ TEST_F(EstimatorNodeTest, WorkerPublishesNavigationAndControlProjectionAndAccept
   ASSERT_EQ(layout->layout.fields.size(), 4u);
   EXPECT_EQ(layout->layout.fields[1].name, "base.orientation");
   EXPECT_EQ(layout->layout.fields[1].coordinate_kind, c::COORDINATE_CONTINUOUS_ANGLE);
+  EXPECT_EQ(layout->layout.fields[0].frame_id, "map");
+  EXPECT_EQ(layout->layout.fields[0].child_frame_id, "base_link");
 
   auto reset = peer->create_client<rpp_ros_interfaces::srv::ResetEstimate>("/estimator_script/reset");
   ASSERT_TRUE(spin_until([&] {return reset->service_is_ready();}, [] {}));
@@ -163,6 +168,16 @@ TEST_F(EstimatorNodeTest, WorkerPublishesNavigationAndControlProjectionAndAccept
   ASSERT_TRUE(spin_until([&] {return odometry && odometry->pose.pose.position.x == 9.0 &&
       projection && projection->values[0] == 9.0;}, [] {}));
   EXPECT_DOUBLE_EQ(odometry->pose.pose.position.y, 4.0);
+
+  auto pose_publisher = peer->create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>("set_pose", 10);
+  geometry_msgs::msg::PoseWithCovarianceStamped pose;
+  pose.header.frame_id = "map";
+  pose.pose.pose.position.x = 6.0;
+  pose.pose.pose.orientation.w = 1.0;
+  for (std::size_t axis = 0; axis < 6; ++axis) {pose.pose.covariance[axis * 6 + axis] = 0.1;}
+  ASSERT_TRUE(spin_until([&] {return odometry && odometry->pose.pose.position.x == 6.0;}, [&] {
+    pose.header.stamp = peer->now(); pose_publisher->publish(pose);
+  }));
   executor.remove_node(estimator); executor.remove_node(peer);
 }
 
@@ -226,6 +241,102 @@ TEST_F(EstimatorNodeTest, NavigationWaitsForClockAndInitializesFromEarliestTimes
   EXPECT_NEAR(odometry->pose.pose.position.x, 2.0, 1e-6);
   EXPECT_EQ(odometry->header.stamp.sec, 1);
   EXPECT_EQ(odometry->header.stamp.nanosec, 20'000'000u);
+  executor.remove_node(estimator); executor.remove_node(peer);
+}
+TEST_F(EstimatorNodeTest, GenericFutureMeasurementsWaitInTimestampOrderAndOwnTheirValues)
+{
+  rclcpp::NodeOptions options;
+  options.parameter_overrides({
+    {"rpp_workspace", std::string(RPP_LOCALIZATION_SOURCE_DIR)},
+    {"script_name", std::string("localization_generic")}, {"configuration", std::string("ekf")},
+    {"use_sim_time", true}, {"predict_to_current_time", false}, {"queue_capacity", 2},
+    {"frequency", 100.0}, {"publish_frequency", 100.0}});
+  auto estimator = std::make_shared<rpp_localization::EstimatorScriptNode>(options);
+  auto peer = std::make_shared<rclcpp::Node>("generic_future_test_peer");
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(estimator); executor.add_node(peer);
+  const auto set_time = [&](std::int64_t time) {
+    std::lock_guard<std::mutex> lock(estimator->get_clock()->get_clock_mutex());
+    EXPECT_EQ(rcl_set_ros_time_override(estimator->get_clock()->get_clock_handle(), time), RCL_RET_OK);
+  };
+  ASSERT_TRUE(estimator->get_clock()->ros_time_is_active());
+  set_time(1'000'000'000);
+  using Estimate = rpp_ros_interfaces::msg::EstimatorEstimate;
+  std::optional<Estimate> estimate;
+  auto subscription = peer->create_subscription<Estimate>("/estimator_script/estimate", 10,
+    [&](Estimate::ConstSharedPtr message) {estimate = *message;});
+  std::vector<double> values(15, 0.0), covariance(225, 0.0);
+  for (std::size_t axis = 0; axis < 15; ++axis) {covariance[axis * 15 + axis] = 1e12;}
+  values[0] = 9.0;
+  ASSERT_EQ(estimator->submit_measurement(0, values, covariance, 1'020'000'000), c::CODE_OK);
+  for (std::size_t axis = 0; axis < 15; ++axis) {covariance[axis * 15 + axis] = 0.1;}
+  values[0] = 2.0;
+  ASSERT_EQ(estimator->submit_measurement(0, values, covariance, 1'010'000'000), c::CODE_OK);
+  values[0] = 1000.0;  // Accepted samples must not borrow these mutable vectors.
+  ASSERT_EQ(estimator->submit_measurement(0, values, covariance, 1'030'000'000), c::CODE_BUDGET_EXCEEDED);
+  for (std::size_t iteration = 0; iteration < 10; ++iteration) {
+    executor.spin_some(); std::this_thread::sleep_for(10ms);
+  }
+  EXPECT_FALSE(estimate.has_value());
+  std::int64_t current_time = 1'020'000'000;
+  const auto deadline = std::chrono::steady_clock::now() + 10s;
+  while ((!estimate || estimate->stamp.nanosec != 20'000'000u) && std::chrono::steady_clock::now() < deadline) {
+    current_time += 10'000'000;
+    set_time(current_time);
+    executor.spin_some(); std::this_thread::sleep_for(10ms);
+  }
+  ASSERT_TRUE(estimate.has_value());
+  EXPECT_EQ(estimate->stamp.sec, 1);
+  EXPECT_EQ(estimate->stamp.nanosec, 20'000'000u);
+  EXPECT_NEAR(estimate->state[0], 2.0, 1e-6);
+  executor.remove_node(estimator); executor.remove_node(peer);
+}
+
+TEST_F(EstimatorNodeTest, ConfiguredSourceWorksWithoutNavigationAndSelectsItsDeclaredCoordinates)
+{
+  std::vector<bool> axes(15, false);
+  axes[0] = true;
+  rclcpp::NodeOptions options;
+  options.parameter_overrides({
+    {"rpp_workspace", std::string(RPP_LOCALIZATION_SOURCE_DIR)},
+    {"script_name", std::string("navigation_estimation")}, {"configuration", std::string("ekf")},
+    {"expose_navigation_topics", false}, {"predict_to_current_time", false},
+    {"measurement_sources.pose.topic", std::string("selected_pose")},
+    {"measurement_sources.pose.axes", axes},
+    {"measurement_sources.odometry.topic", std::string("")},
+    {"measurement_sources.twist.topic", std::string("")},
+    {"measurement_sources.imu.topic", std::string("")},
+    {"publish_frequency", 100.0}});
+  auto estimator = std::make_shared<rpp_localization::EstimatorScriptNode>(options);
+  auto peer = std::make_shared<rclcpp::Node>("source_test_peer");
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(estimator); executor.add_node(peer);
+  std::optional<rpp_ros_interfaces::msg::EstimatorEstimate> estimate;
+  auto subscription = peer->create_subscription<rpp_ros_interfaces::msg::EstimatorEstimate>(
+    "/estimator_script/estimate", 10,
+    [&](rpp_ros_interfaces::msg::EstimatorEstimate::ConstSharedPtr message) {estimate = *message;});
+  auto publisher = peer->create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>("selected_pose", 10);
+  geometry_msgs::msg::PoseWithCovarianceStamped measurement;
+  measurement.header.frame_id = "map";
+  measurement.pose.pose.position.x = 3.5;
+  measurement.pose.pose.orientation.w = 1.0;
+  measurement.pose.covariance[0] = 0.04;
+  bool sent = false;
+  const auto end = std::chrono::steady_clock::now() + 10s;
+  while ((!estimate || estimate->state.empty()) && std::chrono::steady_clock::now() < end) {
+    if (!sent && publisher->get_subscription_count() && subscription->get_publisher_count()) {
+      measurement.header.stamp = peer->now();
+      publisher->publish(measurement);
+      sent = true;
+    }
+    executor.spin_some();
+    std::this_thread::sleep_for(10ms);
+  }
+  ASSERT_TRUE(estimate);
+  ASSERT_EQ(estimate->state.size(), 15u);
+  EXPECT_NEAR(estimate->state[0], 3.5, 1e-8);
+  EXPECT_NEAR(estimate->covariance[0], 0.04, 1e-8);
+  EXPECT_EQ(estimator->count_publishers("odometry/filtered"), 0u);
   executor.remove_node(estimator); executor.remove_node(peer);
 }
 }  // namespace

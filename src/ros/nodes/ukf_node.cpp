@@ -6,6 +6,7 @@ int main(int argc, char** argv)
   try {
     rpp_localization::EstimatorNodeDefaults defaults;
     defaults.configuration = "ukf";
+    defaults.slot_manager_logger_name = "ukf_SM";
     defaults.script_name = "navigation_estimation";
     defaults.expose_navigation = true;
     auto node = std::make_shared<rpp_localization::EstimatorScriptNode>(rclcpp::NodeOptions{}, defaults);

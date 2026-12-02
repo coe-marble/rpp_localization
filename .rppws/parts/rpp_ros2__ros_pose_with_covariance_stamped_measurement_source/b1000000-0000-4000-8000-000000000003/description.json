@@ -1,0 +1,10 @@
+{
+  "Id": "b1000000-0000-4000-8000-000000000003",
+  "Name": "Pose",
+  "PluginType": "rpp_interfaces::SignalSource",
+  "PluginName": "rpp_ros2::RosPoseWithCovarianceStampedMeasurementSource",
+  "Library": "rpp_ros2",
+  "SubcomponentSpec": {},
+  "Subcomponents": {},
+  "ParentComponentInfo": null
+}

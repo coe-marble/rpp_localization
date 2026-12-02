@@ -4,7 +4,8 @@
   "ScriptPath": "include/rpp_localization/estimation/localization_script.hpp",
   "Language": "cpp",
   "Spec": {
-    "estimator": "rpp_interfaces::Estimator"
+    "estimator": "rpp_interfaces::Estimator",
+    "signal_source": "List[rpp_interfaces::SignalSource]"
   },
   "Configurations": {
     "ekf": {
@@ -15,7 +16,8 @@
             "Id": "33333333-3333-4333-8333-333333333333",
             "PluginName": "rpp_localization::Ekf"
           }
-        ]
+        ],
+        "signal_source": []
       }
     },
     "ukf": {
@@ -26,7 +28,8 @@
             "Id": "44444444-4444-4444-8444-444444444444",
             "PluginName": "rpp_localization::Ukf"
           }
-        ]
+        ],
+        "signal_source": []
       }
     }
   },

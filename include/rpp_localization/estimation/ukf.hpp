@@ -115,6 +115,9 @@ public:
     if (status != Status::ok) {
       return status;
     }
+    if constexpr (CollectMetrics) {
+      if (time < time_) {++metrics_->late_measurements;}
+    }
     const bool use_retained = retained_current_ && options_.correction == UkfCorrection::legacy;
     if (!use_retained && !generate_sigma_points()) {
       return Status::numerical_failure;

@@ -12,6 +12,7 @@ namespace rpp_localization::estimation
 struct ExecutionMetrics
 {
   std::uint64_t core_predictions{0}, core_corrections{0}, projected_corrections{0};
+  // Valid late corrections include both replayed and current-posterior updates.
   std::uint64_t late_measurements{0}, replay_attempts{0}, replay_successes{0}, replay_failures{0};
   std::uint64_t replayed_predictions{0}, replayed_corrections{0};
   std::uint64_t tail_events_total{0}, tail_events_max{0};

@@ -63,6 +63,7 @@ target_link_libraries(rpp_localization_numerics INTERFACE Eigen3::Eigen angles::
 add_library(${core_library_name} SHARED
   src/ros/estimator_script_node.cpp
   src/ros/navigation_interface.cpp
+  src/ros/measurement_ingress.cpp
 )
 target_compile_definitions(${core_library_name} PUBLIC
   RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS=$<BOOL:${RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS}>)
@@ -78,6 +79,7 @@ target_link_libraries(${core_library_name}
     rpp_cpp::rpp_cpp
     rpp_interfaces::rpp_interfaces
     rpp_ros2::rpp_ros2
+    rpp_ros2::adapter_runtime
     Threads::Threads
     ${rcl_interfaces_TARGETS}
     ${rpp_ros_interfaces_TARGETS}

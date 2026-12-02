@@ -19,7 +19,9 @@ class GenericLocalizationScript
   using Router = rpp_interfaces::SignalRouter;
 public:
   using Estimate = std::tuple<rpp::ListConst<double>, rpp::ListConst<double>, std::uint64_t, std::uint8_t>;
-  RPP_COMPONENTS({"estimator", "rpp_interfaces::Estimator"})
+  RPP_COMPONENTS(
+    {"estimator", "rpp_interfaces::Estimator"},
+    {"signal_source", "List[rpp_interfaces::SignalSource]"})
 
   explicit GenericLocalizationScript(const rpp::ComponentContext& context) : context_(context)
   {empty_.resize(0);}
