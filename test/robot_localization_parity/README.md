@@ -67,7 +67,8 @@ queues, clock settings, execution scheduling, and benchmark enablement to the no
 
 ## Playback and recording
 
-Playback starts paused. The recorder waits for the initial clock and every
+CTest runs the benchmark in an isolated ROS graph. Playback starts paused.
+The recorder waits for a single bag clock publisher, the initial clock, and every
 filter's sensor subscriptions/output publisher before resuming, so startup
 does not discard the first measurements. CPU sampling starts immediately before
 resume and ends after the output drain period.

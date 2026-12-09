@@ -1,37 +1,39 @@
 #pragma once
 
-#include <rpp_localization/estimation/shared_estimator.hpp>
-#include <rpp_localization/estimation/localization_script.hpp>
+#include <rpp_cpp/runtime_fwd.hpp>
+#include <rpp_localization/estimation/async_replay.hpp>
+#include <rpp_localization/estimation/execution_metrics.hpp>
+
+#include <cstddef>
 #include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace rpp
+{
+class RppDataManager;
+}
+
+namespace rpp_interfaces
+{
+class Estimator;
+}
 
 namespace rpp_localization::estimation
 {
+class SharedEstimatorBase;
+
 // Cold native binding for an execution owner. Scripts use only Estimator;
 // benchmark-policy selection stays within the estimator layer. The execution
 // owner quiesces worker and replay callbacks before prepare/cancel/metrics.
 class ReplayDriver
 {
 public:
-  void prepare(rpp::ConcurrentScriptRuntime& runtime, rpp::RppDataManager& data,
-    bool enabled, std::size_t queue_capacity, const std::string& linked_plugin_hint = {},
-    const std::optional<std::string>& estimator_name = {})
-  {
-    *this = ReplayDriver{};
-    const auto& context = runtime.get_context();
-    const auto& child = context.get_subcomponent_context(
-      "estimator", GenericLocalizationScript::estimator_name(context, estimator_name));
-    auto instance = child.get_instance<rpp_interfaces::Estimator>();
-    if (auto * shared = dynamic_cast<SharedEstimatorBase *>(instance.get())) {
-      bind(*shared, std::move(instance), child, runtime, data, enabled, queue_capacity,
-        linked_plugin_hint); return;
-    }
-    if (enabled) {
-      throw std::invalid_argument(
-        "ROS replay requires an estimator built against the current SharedEstimatorBase headers. "
-        "After rebuilding the node, run 'rpp library refresh rpp_localization --jobs 4'. "
-        "For other estimator implementations, use replay_execution=worker.");
-    }
-  }
+  void prepare(
+    rpp::ConcurrentScriptRuntime & runtime, rpp::RppDataManager & data, bool enabled,
+    std::size_t queue_capacity, const std::string & estimator_name);
 
   bool adopt() const {return adopt_ && adopt_();}
   bool service(std::size_t limit) const {return !service_ || service_(limit);}
@@ -43,32 +45,7 @@ private:
   void bind(
     SharedEstimatorBase & estimator, std::shared_ptr<rpp_interfaces::Estimator> instance,
     const rpp::SubcomponentContext & child, rpp::ConcurrentScriptRuntime & runtime,
-    rpp::RppDataManager & data, bool enabled, std::size_t capacity,
-    const std::string & linked_plugin_hint)
-  {
-    if (enabled && estimator.replay_enabled()) {
-      rpp::ComponentRequest request;
-      for (const auto& status : runtime.get_subcomponent_statuses("estimator")) {
-        if (status.instance_id != child.get_instance_id()) {continue;}
-        const auto record = data.load_component_info(status.component);
-        if (const auto* component = std::get_if<rpp::ComponentRecord>(&record)) {
-          request = {component->folder, component->plugin_name};
-        } else {
-          request = {status.component, linked_plugin_hint.empty() ?
-            child.get_plugin_name() : linked_plugin_hint};
-        }
-        break;
-      }
-      if (request.path.empty()) {throw std::invalid_argument("Cannot resolve the selected estimator profile for replay");}
-      estimator.prepare_replica(data, request, capacity);
-    }
-    keep_alive_ = std::move(instance);
-    adopt_ = [&estimator] {return estimator.adopt_replay();};
-    service_ = [&estimator](std::size_t limit) {return estimator.service_replay(limit);};
-    cancel_ = [&estimator] {estimator.cancel_replay();};
-    phase_ = [&estimator] {return estimator.replay_phase();};
-    metrics_ = [&estimator] {return estimator.execution_metrics();};
-  }
+    rpp::RppDataManager & data, bool enabled, std::size_t capacity);
   std::shared_ptr<rpp_interfaces::Estimator> keep_alive_;
   std::function<bool()> adopt_;
   std::function<bool(std::size_t)> service_;
@@ -87,7 +64,7 @@ public:
     drivers_.clear();
     drivers_.reserve(estimators.size());
     for (const auto & name : estimators) {
-      drivers_.emplace_back().prepare(runtime, data, enabled, queue_capacity, {}, name);
+      drivers_.emplace_back().prepare(runtime, data, enabled, queue_capacity, name);
     }
   }
 

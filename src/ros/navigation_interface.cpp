@@ -1,4 +1,5 @@
 #include <rpp_localization/ros/navigation_interface.hpp>
+#include <rpp_localization/ros/estimator_node_helpers.hpp>
 #include <rpp_localization/ros/estimator_script_node.hpp>
 #include <rpp_ros2/measurement_helpers.hpp>
 #include <rpp_ros2/script_layout.hpp>
@@ -403,7 +404,7 @@ void NavigationInterface::set_pose(const geometry_msgs::msg::PoseWithCovarianceS
       request.covariance[state_.tangent[role] * n + state_.tangent[role]] = 1e-6;
     }
   }
-  request.activate = node_.script_->is_active();
+  request.activate = node_.estimator_active();
   rpp_ros_interfaces::srv::ResetEstimate::Response response;
   node_.reset(request, response, true);
 }

@@ -9,6 +9,7 @@
 #include <rpp_localization/estimation/localization_script.hpp>
 #include <rpp_localization/estimation/rpp_support.hpp>
 #include <rpp_localization/estimation/replay_driver.hpp>
+#include <rpp_localization/estimation/shared_estimator.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -360,11 +361,11 @@ TEST(SharedEstimator, LiveGatesRetainThePosteriorAndStartNewReplayHistory)
     auto runtime = builder.build_script({profile, configuration, std::nullopt});
     ASSERT_TRUE(runtime.configure().success);
     const auto & context = runtime.get_context();
-    const auto name = rpp_localization::GenericLocalizationScript::estimator_name(context);
+    const std::string name = configuration == "ekf" ? "DefaultEkfEstimator" : "DefaultUkfEstimator";
     const auto estimator = context.get_subcomponent_context("estimator", name)
       .get_instance<rpp_interfaces::Estimator>();
     rpp_localization::estimation::ReplayDriver replay;
-    replay.prepare(runtime, manager, true, 16);
+    replay.prepare(runtime, manager, true, 16, name);
     rpp_localization::GenericLocalizationScript script(context);
     script.prepare();
     const auto initial = values(15);
@@ -407,11 +408,11 @@ TEST(SharedEstimator, OneScriptUsesAStableEstimatorWhileItsReplicaReplaysAndChan
       std::optional<std::string>{configuration}, std::nullopt});
     ASSERT_TRUE(runtime.configure().success);
     const auto& context = runtime.get_context();
-    const auto name = rpp_localization::GenericLocalizationScript::estimator_name(context);
+    const std::string name = configuration == "ekf" ? "DefaultEkfEstimator" : "DefaultUkfEstimator";
     auto estimator = context.get_subcomponent_context("estimator", name)
       .get_instance<rpp_interfaces::Estimator>();
     rpp_localization::estimation::ReplayDriver replay;
-    replay.prepare(runtime, manager, true, 16);
+    replay.prepare(runtime, manager, true, 16, name);
     rpp_localization::GenericLocalizationScript script(runtime.get_context());
     script.prepare();
     auto initial = values(15); initial[6] = 1.0;
@@ -470,13 +471,13 @@ TEST(SharedEstimator, RosReplayModeDoesNotConstructAReplicaWhenHistoryIsDisabled
       std::optional<std::string>{configuration}, std::nullopt});
     ASSERT_TRUE(runtime.configure().success);
     const auto& context = runtime.get_context();
-    auto estimator = context.get_subcomponent_context(
-      "estimator", rpp_localization::GenericLocalizationScript::estimator_name(context))
+    const std::string name = configuration == "ekf" ? "DefaultEkfEstimator" : "DefaultUkfEstimator";
+    auto estimator = context.get_subcomponent_context("estimator", name)
       .get_instance<rpp_interfaces::Estimator>();
     const auto * shared = dynamic_cast<const e::SharedEstimatorBase *>(estimator.get());
     ASSERT_NE(shared, nullptr); EXPECT_FALSE(shared->replay_enabled());
     e::ReplayDriver replay;
-    ASSERT_NO_THROW(replay.prepare(runtime, manager, true, 16));
+    ASSERT_NO_THROW(replay.prepare(runtime, manager, true, 16, name));
     rpp_localization::GenericLocalizationScript script(runtime.get_context());
     script.prepare();
     auto initial = values(15), p = covariance(15, 0.01), q = covariance(15, 0.0);
@@ -507,7 +508,9 @@ TEST(SharedEstimator, StaleSamplesDoNotDiscardARepairedCandidateAndDeactivationC
     auto runtime = builder.build_script({rpp::LibraryScript{"rpp_localization", "localization_generic"},
       std::optional<std::string>{configuration}, std::nullopt});
     ASSERT_TRUE(runtime.configure().success);
-    e::ReplayDriver replay; replay.prepare(runtime, manager, true, 16);
+    const std::string name = configuration == "ekf" ? "DefaultEkfEstimator" : "DefaultUkfEstimator";
+    e::ReplayDriver replay;
+    replay.prepare(runtime, manager, true, 16, name);
     rpp_localization::GenericLocalizationScript script(runtime.get_context());
     script.prepare();
     auto initial = values(15), p = covariance(15, 0.01), q = covariance(15, 0.0);

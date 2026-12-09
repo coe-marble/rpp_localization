@@ -1,4 +1,6 @@
 #include <rpp_localization/ros/estimator_script_node.hpp>
+#include <rpp_localization/ros/estimator_node_helpers.hpp>
+#include <rpp_plugin_types/rpp_interfaces/SignalSource.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -165,7 +167,7 @@ std::uint8_t EstimatorScriptNode::submit_measurement_target(const PendingMeasure
   };
   if (!initialized_) {
     ManagementPause pause(*this);
-    if (!script_->is_active()) {return c::CODE_NOT_READY;}
+    if (!estimator_active()) {return c::CODE_NOT_READY;}
     auto& port = ports_[port_index];
     if (!copy_sample(port.values, port.covariance)) {return c::CODE_INVALID_INPUT;}
     const auto code = begin(sample.time, port_index);

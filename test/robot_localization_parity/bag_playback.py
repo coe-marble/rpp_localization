@@ -11,8 +11,13 @@ from rosgraph_msgs.msg import Clock
 def _missing_endpoints(node, filter_names, sensor_topics):
     missing = []
     for topic in ["/clock", *sensor_topics]:
-        publishers = [endpoint for endpoint in node.get_publishers_info_by_topic(topic)
+        endpoints = node.get_publishers_info_by_topic(topic)
+        publishers = [endpoint for endpoint in endpoints
                       if endpoint.node_name == "rosbag2_player" and endpoint.node_namespace == "/"]
+        if topic == "/clock" and len(endpoints) > 1:
+            names = ", ".join(f"{endpoint.node_namespace.rstrip('/')}/{endpoint.node_name}"
+                              for endpoint in endpoints)
+            missing.append(f"one bag clock publisher (found {names})")
         if not publishers:
             missing.append(f"bag publisher on {topic}")
         subscribers = node.get_subscriptions_info_by_topic(topic)

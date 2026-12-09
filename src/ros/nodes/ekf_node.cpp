@@ -1,20 +1,11 @@
-#include <rpp_localization/ros/estimator_script_node.hpp>
+#include <rpp_localization/ros/estimator_node_entry.hpp>
 
-int main(int argc, char** argv)
+int main(int argc, char ** argv)
 {
-  rclcpp::init(argc, argv);
-  try {
-    rpp_localization::EstimatorNodeDefaults defaults;
-    defaults.configuration = "ekf";
-    defaults.slot_manager_logger_name = "ekf_SM";
-    defaults.script_name = "navigation_estimation";
-    defaults.expose_navigation = true;
-    auto node = std::make_shared<rpp_localization::EstimatorScriptNode>(rclcpp::NodeOptions{}, defaults);
-    rclcpp::executors::SingleThreadedExecutor executor;
-    executor.add_node(node); executor.spin();
-  } catch (const std::exception& error) {
-    RCLCPP_ERROR(rclcpp::get_logger("estimator_script"), "%s", error.what());
-    rclcpp::shutdown(); return 1;
-  }
-  rclcpp::shutdown(); return 0;
+  rpp_localization::EstimatorNodeDefaults defaults;
+  defaults.configuration = "ekf";
+  defaults.slot_manager_logger_name = "ekf_SM";
+  defaults.script_name = "navigation_estimation";
+  defaults.expose_navigation = true;
+  return rpp_localization::run_estimator_node(argc, argv, defaults);
 }

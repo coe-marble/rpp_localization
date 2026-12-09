@@ -25,29 +25,9 @@ class LocalizationEstimatorBinding
   using Router = rpp_interfaces::SignalRouter;
 public:
   using Estimate = std::tuple<rpp::ListConst<double>, rpp::ListConst<double>, std::uint64_t, std::uint8_t>;
-  // Keep the unnamed lookup for existing exclusive slots and select the first registered
-  // estimator for list slots when the caller uses the legacy single-estimate interface.
-  static std::optional<std::string> estimator_name(
-    const rpp::ComponentContext & context, std::optional<std::string> requested = {})
-  {
-    if (requested) {
-      return requested;
-    }
-    try {
-      context.get_subcomponent_context("estimator");
-      return std::nullopt;
-    } catch (const rpp::LifecycleError &) {
-      const auto estimators = context.enumerate_subcomponent_contexts("estimator");
-      if (estimators.begin() != estimators.end()) {
-        return (*estimators.begin())->get_name();
-      }
-      throw;
-    }
-  }
-
   explicit LocalizationEstimatorBinding(
-    const rpp::ComponentContext& context, std::optional<std::string> estimator = {})
-  : selected_name_(estimator_name(context, std::move(estimator)).value_or("")), context_(context)
+    const rpp::ComponentContext & context, const std::string & estimator_name)
+  : selected_name_(estimator_name), context_(context)
   {empty_.resize(0);}
 
   void prepare(std::optional<rpp_interfaces::FieldLayout> input_source = {},
@@ -217,8 +197,7 @@ public:
 private:
   const rpp::SubcomponentContext & estimator_context() const
   {
-    return selected_name_.empty() ? context_.get_subcomponent_context(estimator_slot_) :
-           context_.get_subcomponent_context(estimator_slot_, selected_name_);
+    return context_.get_subcomponent_context(estimator_slot_, selected_name_);
   }
 
   struct MeasurementRoute
@@ -268,12 +247,6 @@ public:
   : context_(context), selected_(std::move(estimator))
   {}
 
-  static auto estimator_name(
-    const rpp::ComponentContext & context, std::optional<std::string> requested = {})
-  {
-    return LocalizationEstimatorBinding::estimator_name(context, std::move(requested));
-  }
-
   static std::vector<std::string> estimator_names(
     const rpp::ComponentContext & context, const std::optional<std::string> & selected = {})
   {
@@ -285,18 +258,11 @@ public:
       const auto & child = context.get_subcomponent_context("estimator", selected);
       return configured(child) ? std::vector<std::string>{*selected} : std::vector<std::string>{};
     }
-    // Older exclusive configurations still use their selected estimator.
-    try {
-      const auto & child = context.get_subcomponent_context("estimator");
-      return configured(child) ? std::vector<std::string>{child.get_name()} :
-             std::vector<std::string>{};
-    } catch (const rpp::LifecycleError &) {
-      std::vector<std::string> names;
-      for (const auto & child : context.enumerate_subcomponent_contexts("estimator")) {
-        if (configured(*child)) {names.push_back(child->get_name());}
-      }
-      return names;
+    std::vector<std::string> names;
+    for (const auto & child : context.enumerate_subcomponent_contexts("estimator")) {
+      if (configured(*child)) {names.push_back(child->get_name());}
     }
+    return names;
   }
 
   void prepare(std::optional<FieldLayout> input_source = {},

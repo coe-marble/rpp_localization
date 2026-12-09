@@ -1,11 +1,12 @@
 #pragma once
 
-#include <rpp_localization/estimation/localization_script.hpp>
 #include <rpp_localization/estimation/prepared_queue.hpp>
 #include <rpp_localization/estimation/replay_driver.hpp>
-#include <rpp_localization/ros/estimator_node_helpers.hpp>
 #include <rpp_localization/ros/benchmark_timing.hpp>
+#include <rpp_localization/ros/estimator_node_entry.hpp>
 #include <rpp_localization/ros/worker_metrics.hpp>
+#include <rpp_cpp/list_definitions.hpp>
+#include <rpp_interfaces/field_layout.hpp>
 #include <rpp_ros_interfaces/msg/estimator_estimate.hpp>
 #include <rpp_ros_interfaces/msg/estimator_input.hpp>
 #include <rpp_ros_interfaces/msg/estimator_status.hpp>
@@ -13,9 +14,9 @@
 #include <rpp_ros_interfaces/msg/numeric_sample.hpp>
 #include <rpp_ros_interfaces/msg/script_graph.hpp>
 #include <rpp_cpp/component_runtime_builder.hpp>
-#include <rpp_plugin_types/rpp_interfaces/SignalSource.hpp>
 #include <rpp_ros2/adapter_runtime.hpp>
 #include <rpp_ros2/slot_manager_ros.hpp>
+#include <rclcpp/rclcpp.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 #include <std_srvs/srv/trigger.hpp>
 
@@ -30,18 +31,13 @@
 #include <thread>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace rpp_localization
 {
+class GenericLocalizationScript;
 class NavigationInterface;
-struct EstimatorNodeDefaults
-{
-  std::string configuration;
-  std::string script_name{"localization_generic"};
-  bool expose_navigation{false};
-  std::string slot_manager_logger_name{"estimator_SM"};
-};
 
 // ROS ingress and lifecycle run on a SingleThreadedExecutor. A separate worker
 // owns live numeric execution; the ROS executor services the idle replay replica.
@@ -59,10 +55,9 @@ public:
     EstimatorNodeDefaults defaults = {});
   ~EstimatorScriptNode() override;
 
-  const rpp_interfaces::FieldLayout& state_layout() const {return script_->state_layout();}
-  const rpp_interfaces::FieldLayout& input_layout() const {return script_->input_layout();}
-  const std::vector<rpp_interfaces::FieldLayout>& measurement_layouts() const
-  {return script_->measurement_layouts();}
+  const rpp_interfaces::FieldLayout & state_layout() const;
+  const rpp_interfaces::FieldLayout & input_layout() const;
+  const std::vector<rpp_interfaces::FieldLayout> & measurement_layouts() const;
   std::uint64_t layout_revision() const {return revision_;}
   void set_prediction_policy(PredictionPolicy policy);
   std::uint8_t submit_measurement(std::uint32_t index, const std::vector<double>& values,
@@ -73,6 +68,7 @@ public:
 
 private:
   friend class NavigationInterface;
+  static constexpr char runtime_metrics_name_[] = "runtime_metrics";
   struct Port
   {
     rpp::List<double> values, covariance;
@@ -131,6 +127,8 @@ private:
     std::size_t next_target{0};  // Resume fan-out after worker queue backpressure.
   };
   void build_runtime();
+  bool estimator_active() const;
+  std::pair<std::string, std::uint32_t> estimator_measurement_port(std::size_t port) const;
   void prepare();
   void publish_layout();
   void publish_runtime_metrics();

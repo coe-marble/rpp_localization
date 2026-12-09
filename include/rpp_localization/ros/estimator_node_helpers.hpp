@@ -1,8 +1,8 @@
 #pragma once
 
+#include <rpp_cpp/list_definitions.hpp>
 #include <rpp_interfaces/field_routing.hpp>
 #include <rpp_interfaces/signal_router.hpp>
-#include <rpp_localization/estimation/rpp_support.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include <cmath>

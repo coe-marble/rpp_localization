@@ -61,9 +61,11 @@ target_link_libraries(rpp_localization_numerics INTERFACE Eigen3::Eigen angles::
 
 # Numerical implementations are header-only; retain the shared target for ROS adapters.
 add_library(${core_library_name} SHARED
+  src/ros/estimator_script_layout.cpp
   src/ros/estimator_script_node.cpp
   src/ros/navigation_interface.cpp
   src/ros/measurement_ingress.cpp
+  src/ros/replay_driver.cpp
 )
 target_include_directories(${core_library_name}
   PUBLIC
@@ -138,6 +140,7 @@ if(BUILD_TESTING)
     add_launch_test(test/test_ekf_rosbag_integration.launch.py TIMEOUT 150)
   endif()
   if(RPP_LOCALIZATION_ENABLE_BAG_BENCHMARKS)
+    find_package(ament_cmake_ros REQUIRED)
     find_package(launch_testing_ament_cmake REQUIRED)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS)
       add_library(rpp_localization_worker_metrics SHARED
@@ -148,7 +151,10 @@ if(BUILD_TESTING)
     endif()
     # robot_localization is a runtime test dependency in package.xml. The launch
     # test resolves its executable through the ament index; no libraries are linked.
-    add_launch_test(test/robot_localization_parity/test_robot_localization_parity.launch.py TIMEOUT 7200)
+    # All filters and the bag player share the benchmark's isolated ROS graph.
+    add_launch_test(test/robot_localization_parity/test_robot_localization_parity.launch.py
+      RUNNER "${ament_cmake_ros_DIR}/run_test_isolated.py"
+      TIMEOUT 7200)
   endif()
 endif()
 

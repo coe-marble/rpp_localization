@@ -187,7 +187,8 @@ sigma points. Stale observations replay the affected suffix; failures or gated
 new late observations restore the original posterior. Events older than the
 retained anchor return `codeStaleInput`.
 
-The ROS node defaults to `replay_execution: ros`. `SharedEstimatorBase` owns an
+The ROS node defaults to `replay_execution: ros`, which requires estimators
+that derive from `SharedEstimatorBase`. The base class owns an
 idle second estimator/model instance, while the script and SignalRouter remain
 single. A late sample transfers a checkpoint and retained history to that spare;
 the live worker continues, mirroring subsequent operations into a prepared queue.
