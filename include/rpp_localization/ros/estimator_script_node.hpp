@@ -6,12 +6,12 @@
 #include <rpp_localization/ros/estimator_node_helpers.hpp>
 #include <rpp_localization/ros/benchmark_timing.hpp>
 #include <rpp_localization/ros/worker_metrics.hpp>
-#include <rpp_ros_interfaces/msg/estimator_layout.hpp>
 #include <rpp_ros_interfaces/msg/estimator_estimate.hpp>
 #include <rpp_ros_interfaces/msg/estimator_input.hpp>
 #include <rpp_ros_interfaces/msg/estimator_status.hpp>
 #include <rpp_ros_interfaces/srv/reset_estimate.hpp>
 #include <rpp_ros_interfaces/msg/numeric_sample.hpp>
+#include <rpp_ros_interfaces/msg/script_graph.hpp>
 #include <rpp_cpp/component_runtime_builder.hpp>
 #include <rpp_plugin_types/rpp_interfaces/SignalSource.hpp>
 #include <rpp_ros2/adapter_runtime.hpp>
@@ -112,10 +112,15 @@ private:
   };
   struct MeasurementSourceBinding
   {
+    struct Target
+    {
+      std::uint32_t port{0};
+      std::vector<std::size_t> value_route, covariance_route;
+    };
+
     std::string name, instance_id;
     rpp_interfaces::FieldLayout layout;
-    std::uint32_t port{0};
-    std::vector<std::size_t> value_route, covariance_route;
+    std::vector<Target> targets;
   };
   struct PendingMeasurement
   {
@@ -123,16 +128,20 @@ private:
     rpp::ListConst<double> values, covariance;
     std::uint64_t time;
     std::uint32_t port{0};  // Used for generic ingress, which already has estimator field order.
+    std::size_t next_target{0};  // Resume fan-out after worker queue backpressure.
   };
   void build_runtime();
   void prepare();
+  void publish_layout();
   void prepare_measurement_sources(bool activate = false);
   void clear_source_measurements();
   void poll_measurements();
   void retain_measurement(PendingMeasurement sample);
   std::uint8_t retain_future_measurement(std::uint32_t port, const std::vector<double>& values,
     const std::vector<double>& covariance, std::uint64_t time);
-  std::uint8_t submit_pending_measurement(const PendingMeasurement& sample);
+  std::uint8_t submit_pending_measurement(PendingMeasurement& sample);
+  std::uint8_t submit_measurement_target(const PendingMeasurement& sample,
+    const MeasurementSourceBinding::Target* target);
   void reset_measurement_sources();
   void tick();
   void run_worker();
@@ -155,6 +164,7 @@ private:
   void slot_changed(const rpp_ros2::SlotOperation& operation);
   void before_slot_operation(const rpp_ros2::SlotOperation& operation);
   void observe_estimator() noexcept;
+  std::vector<std::string> estimator_instances() const;
 
   // Declared before the component runtime: plugins release their borrowed ROS
   // handles before this binding and the node itself are destroyed.
@@ -172,6 +182,7 @@ private:
   std::vector<MeasurementSourceBinding> measurement_sources_;
   std::vector<PendingMeasurement> pending_measurements_;
   bool measurement_sources_dirty_{false};
+  bool layout_dirty_{false};
   std::vector<StateRoute> state_routes_;
   std::map<std::string, rpp_interfaces::FieldLayout> state_interface_definitions_;
   Estimate estimate_, worker_estimate_;
@@ -190,11 +201,10 @@ private:
   std::thread worker_;
   BenchmarkTiming benchmark_;
   WorkerMetrics worker_metrics_;
-  estimation::ReplayDriver replay_driver_;
+  estimation::ScriptReplay replay_driver_;
   bool replay_on_ros_{true};
   std::size_t replay_capacity_{4096}, replay_events_per_tick_{64};
-  std::string replay_plugin_hint_;
-  std::string estimator_instance_id_;
+  std::vector<std::string> estimator_instance_ids_;
   std::chrono::nanoseconds worker_period_{33'333'333};
   std::uint64_t epoch_{0};
   std::uint64_t epoch_start_{0};
@@ -203,7 +213,8 @@ private:
   bool configured_{false}, initialized_{false}, enabled_{true}, input_ready_{false};
   bool primed_{false}, routes_dirty_{false}, activate_on_start_{true};
   bool predict_current_{true}, initialize_from_measurement_{true};
-  rclcpp::Publisher<rpp_ros_interfaces::msg::EstimatorLayout>::SharedPtr layout_publisher_;
+  std::string layout_source_;
+  rclcpp::Publisher<rpp_ros_interfaces::msg::ScriptGraph>::SharedPtr layout_publisher_;
   rclcpp::Publisher<Estimate>::SharedPtr estimate_publisher_;
   rclcpp::Publisher<rpp_ros_interfaces::msg::NumericSample>::SharedPtr state_publisher_;
   rclcpp::Publisher<rpp_ros_interfaces::msg::EstimatorStatus>::SharedPtr status_publisher_;

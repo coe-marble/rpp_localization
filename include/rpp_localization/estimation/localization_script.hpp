@@ -5,8 +5,13 @@
 #include <rpp_plugin_types/rpp_interfaces/Estimator.hpp>
 #include <rpp_interfaces/signal_router.hpp>
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <tuple>
+#include <unordered_map>
+#include <utility>
 
 namespace rpp_localization
 {
@@ -14,22 +19,40 @@ namespace rpp_localization
 // Shared-interface localization coordinator. ROS ingress can supply values in
 // source field order; the router and covariance routes are prepared once.
 // The application serializes calls and pauses execution before prepare().
-class GenericLocalizationScript
+class LocalizationEstimatorBinding
 {
   using Router = rpp_interfaces::SignalRouter;
 public:
   using Estimate = std::tuple<rpp::ListConst<double>, rpp::ListConst<double>, std::uint64_t, std::uint8_t>;
-  RPP_COMPONENTS(
-    {"estimator", "rpp_interfaces::Estimator"},
-    {"signal_source", "List[rpp_interfaces::SignalSource]"})
+  // Keep the unnamed lookup for existing exclusive slots and select the first registered
+  // estimator for list slots when the caller uses the legacy single-estimate interface.
+  static std::optional<std::string> estimator_name(
+    const rpp::ComponentContext & context, std::optional<std::string> requested = {})
+  {
+    if (requested) {
+      return requested;
+    }
+    try {
+      context.get_subcomponent_context("estimator");
+      return std::nullopt;
+    } catch (const rpp::LifecycleError &) {
+      const auto estimators = context.enumerate_subcomponent_contexts("estimator");
+      if (estimators.begin() != estimators.end()) {
+        return (*estimators.begin())->get_name();
+      }
+      throw;
+    }
+  }
 
-  explicit GenericLocalizationScript(const rpp::ComponentContext& context) : context_(context)
+  explicit LocalizationEstimatorBinding(
+    const rpp::ComponentContext& context, std::optional<std::string> estimator = {})
+  : selected_name_(estimator_name(context, std::move(estimator)).value_or("")), context_(context)
   {empty_.resize(0);}
 
   void prepare(std::optional<rpp_interfaces::FieldLayout> input_source = {},
     const std::vector<rpp_interfaces::FieldLayout>& measurement_sources = {})
   {
-    const auto& child = context_.get_subcomponent_context(estimator_slot_);
+    const auto& child = estimator_context();
     if (child.is_active()) {throw std::logic_error("Deactivate the estimator before preparing routes");}
     prepared_ = false;
     auto estimator = child.get_instance<rpp_interfaces::Estimator>();
@@ -85,7 +108,7 @@ public:
   {
     namespace c = rpp_interfaces::contract;
     if (!prepared_) {prepare();}
-    const auto& child = context_.get_subcomponent_context(estimator_slot_);
+    const auto& child = estimator_context();
     if (child.is_active()) {return c::CODE_REJECTED;}
     if (child.get_instance_id() != instance_id_) {return c::CODE_NOT_READY;}
     const auto status = child.get_instance<rpp_interfaces::Estimator>()->initialize(state, covariance, time);
@@ -98,7 +121,7 @@ public:
   {
     namespace c = rpp_interfaces::contract;
     if (!prepared_) {return c::CODE_NOT_READY;}
-    const auto& child = context_.get_subcomponent_context(estimator_slot_);
+    const auto& child = estimator_context();
     if (child.get_instance_id() != instance_id_) {return c::CODE_NOT_READY;}
     const bool was_active = child.is_active();
     if (was_active && !child.deactivate().success) {return c::CODE_NOT_READY;}
@@ -120,12 +143,12 @@ public:
 
   bool activate() const
   {
-    const auto& child = context_.get_subcomponent_context(estimator_slot_);
+    const auto& child = estimator_context();
     return prepared_ && child.get_instance_id() == instance_id_ && child.activate().success;
   }
   bool deactivate() const
   {
-    const auto& child = context_.get_subcomponent_context(estimator_slot_);
+    const auto& child = estimator_context();
     return prepared_ && child.get_instance_id() == instance_id_ &&
            (!child.is_active() || child.deactivate().success);
   }
@@ -191,6 +214,12 @@ public:
   const std::vector<rpp_interfaces::FieldLayout>& measurement_layouts() const {return measurement_layouts_;}
 
 private:
+  const rpp::SubcomponentContext & estimator_context() const
+  {
+    return selected_name_.empty() ? context_.get_subcomponent_context(estimator_slot_) :
+           context_.get_subcomponent_context(estimator_slot_, selected_name_);
+  }
+
   struct MeasurementRoute
   {
     Router::RouteId writer{0}, reader{0};
@@ -218,5 +247,324 @@ private:
   std::vector<MeasurementRoute> measurements_;
   rpp::List<double> covariance_, empty_;
   bool prepared_{false};
+};
+
+// Each estimator owns a disjoint state block. The published estimate uses one
+// state row and a block-diagonal covariance in the same component order.
+namespace c = rpp_interfaces::contract;
+
+class GenericLocalizationScript
+{
+  using FieldLayout = rpp_interfaces::FieldLayout;
+public:
+  using Estimate = LocalizationEstimatorBinding::Estimate;
+  RPP_COMPONENTS(
+    {"estimator", "List[rpp_interfaces::Estimator]"},
+    {"signal_source", "List[rpp_interfaces::SignalSource]"})
+
+  explicit GenericLocalizationScript(
+    const rpp::ComponentContext & context, std::optional<std::string> estimator = {})
+  : context_(context), selected_(std::move(estimator))
+  {}
+
+  static auto estimator_name(
+    const rpp::ComponentContext & context, std::optional<std::string> requested = {})
+  {
+    return LocalizationEstimatorBinding::estimator_name(context, std::move(requested));
+  }
+
+  static std::vector<std::string> estimator_names(
+    const rpp::ComponentContext & context, const std::optional<std::string> & selected = {})
+  {
+    const auto configured = [](const rpp::SubcomponentContext & child) {
+        const auto state = child.get_state();
+        return state == rpp::LifecycleState::INACTIVE || state == rpp::LifecycleState::ACTIVE;
+      };
+    if (selected) {
+      const auto & child = context.get_subcomponent_context("estimator", selected);
+      return configured(child) ? std::vector<std::string>{*selected} : std::vector<std::string>{};
+    }
+    // Older exclusive configurations still use their selected estimator.
+    try {
+      const auto & child = context.get_subcomponent_context("estimator");
+      return configured(child) ? std::vector<std::string>{child.get_name()} :
+             std::vector<std::string>{};
+    } catch (const rpp::LifecycleError &) {
+      std::vector<std::string> names;
+      for (const auto & child : context.enumerate_subcomponent_contexts("estimator")) {
+        if (configured(*child)) {names.push_back(child->get_name());}
+      }
+      return names;
+    }
+  }
+
+  void prepare(std::optional<FieldLayout> input_source = {},
+    const std::vector<FieldLayout> & measurement_sources = {})
+  {
+    prepared_ = false;
+    blocks_.clear();
+    measurements_.clear();
+    measurement_layouts_.clear();
+    state_layout_ = {};
+    input_layout_ = {};
+    std::unordered_map<std::string, std::string> state_writers;
+    std::vector<std::size_t> measurement_counts;
+    for (const auto & name : estimator_names(context_, selected_)) {
+      const auto & child = context_.get_subcomponent_context("estimator", name);
+      const auto estimator = child.get_instance<rpp_interfaces::Estimator>();
+      const auto description = estimator->getDesc().as_struct();
+      const FieldLayout state(description.state.fields);
+      const auto combined_width = state_layout_.tangent_size() + state.tangent_size();
+      if (combined_width != 0 &&
+        combined_width > rpp_interfaces::SignalRouter::max_values / combined_width)
+      {
+        throw std::invalid_argument("Combined covariance exceeds prepared routing capacity");
+      }
+      rpp_interfaces::validate_signal_source("localization state", name, state, state_writers);
+      for (const auto & field : state.fields()) {
+        state_writers.emplace(field.name, name);
+      }
+      blocks_.emplace_back(context_, name, state_layout_.size(), state_layout_.tangent_size(),
+        state.size(), state.tangent_size());
+      state_layout_ = rpp_interfaces::merge_fields(state_layout_, state);
+      input_layout_ = rpp_interfaces::merge_fields(input_layout_, FieldLayout(description.inputs.fields));
+      measurement_counts.push_back(description.measurements.size());
+      for (std::size_t port = 0; port < description.measurements.size(); ++port) {
+        measurements_.emplace_back(blocks_.size() - 1, static_cast<std::uint32_t>(port));
+        measurement_layouts_.emplace_back(description.measurements[port].fields);
+      }
+    }
+    if (blocks_.empty()) {
+      throw std::invalid_argument("Configure at least one estimator");
+    }
+    if (!measurement_sources.empty() && measurement_sources.size() != measurement_layouts_.size()) {
+      throw std::invalid_argument("Provide one source layout per estimator measurement port");
+    }
+    std::size_t first_measurement = 0;
+    for (std::size_t index = 0; index < blocks_.size(); ++index) {
+      const auto count = measurement_counts[index];
+      std::vector<FieldLayout> sources;
+      if (!measurement_sources.empty()) {
+        sources.assign(measurement_sources.begin() + first_measurement,
+          measurement_sources.begin() + first_measurement + count);
+      }
+      blocks_[index].binding.prepare(input_source ? *input_source : input_layout_, sources);
+      first_measurement += count;
+    }
+    const auto tangent_width = state_layout_.tangent_size();
+    state_.resize(state_layout_.size());
+    covariance_.resize(tangent_width * tangent_width);
+    for (std::size_t index = 0; index < covariance_.size(); ++index) {
+      covariance_[index] = 0.0;
+    }
+    consistent_ = true;
+    prepared_ = true;
+  }
+
+  std::uint8_t initialize(rpp::ListConst<double> state, rpp::ListConst<double> covariance,
+    std::uint64_t time, bool activate = true)
+  {
+    if (!prepared_) {prepare();}
+    return set_state(state, covariance, time, activate, false);
+  }
+
+  std::uint8_t reset(rpp::ListConst<double> state, rpp::ListConst<double> covariance,
+    std::uint64_t time, bool activate = true)
+  {
+    if (!prepared_) {return c::CODE_NOT_READY;}
+    return set_state(state, covariance, time, activate, true);
+  }
+
+  bool is_active() const
+  {
+    return prepared_ && consistent_ &&
+           std::all_of(blocks_.begin(), blocks_.end(), [](const auto & block) {
+             return block.binding.is_active();
+           });
+  }
+
+  bool activate() const
+  {
+    if (!prepared_ || !consistent_) {return false;}
+    for (auto block = blocks_.begin(); block != blocks_.end(); ++block) {
+      if (!block->binding.activate()) {
+        for (auto active = blocks_.begin(); active != block; ++active) {
+          active->binding.deactivate();
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool deactivate() const
+  {
+    bool success = prepared_;
+    for (const auto & block : blocks_) {
+      success = block.binding.deactivate() && success;
+    }
+    return success;
+  }
+
+  std::uint8_t predict(rpp::ListConst<double> input, rpp::ListConst<double> covariance,
+    std::uint64_t time, std::uint64_t dt, std::uint64_t input_dt)
+  {
+    if (!prepared_ || !consistent_) {return c::CODE_NOT_READY;}
+    if (blocks_.size() == 1) {
+      return blocks_.front().binding.predict(input, covariance, time, dt, input_dt);
+    }
+    if (!valid_covariance(covariance)) {return c::CODE_INVALID_INPUT;}
+    auto result = c::CODE_OK;
+    for (std::size_t index = 0; index < blocks_.size(); ++index) {
+      auto & block = blocks_[index];
+      copy_covariance(block, covariance);
+      const auto code = block.binding.predict(input, block.covariance, time, dt, input_dt);
+      if (!success(code)) {
+        // A partially advanced estimate must remain unavailable until reset.
+        if (index != 0) {consistent_ = false;}
+        return code;
+      }
+      if (code == c::CODE_LIMITED) {result = code;}
+    }
+    return result;
+  }
+
+  std::uint8_t correct(std::uint32_t index, rpp::ListConst<double> values,
+    rpp::ListConst<double> covariance, std::uint64_t time)
+  {
+    if (!prepared_ || !consistent_) {return c::CODE_NOT_READY;}
+    if (index >= measurements_.size()) {return c::CODE_INVALID_INPUT;}
+    const auto [block, port] = measurements_[index];
+    return blocks_[block].binding.correct(port, values, covariance, time);
+  }
+
+  Estimate estimate()
+  {
+    if (!prepared_ || !consistent_) {return failure(c::CODE_NOT_READY);}
+    if (blocks_.size() == 1) {return blocks_.front().binding.estimate();}
+    std::uint64_t time = 0;
+    auto result = c::CODE_OK;
+    const auto width = state_layout_.tangent_size();
+    for (std::size_t index = 0; index < blocks_.size(); ++index) {
+      auto & block = blocks_[index];
+      auto [state, covariance, stamp, code] = block.binding.estimate();
+      if (!success(code)) {return failure(code);}
+      if (index == 0) {time = stamp;}
+      if (stamp != time) {return failure(c::CODE_NOT_READY);}
+      if (code == c::CODE_LIMITED) {result = code;}
+      for (std::size_t axis = 0; axis < state.size(); ++axis) {
+        state_[block.state_offset + axis] = state[axis];
+      }
+      for (std::size_t row = 0; row < block.tangent_width; ++row) {
+        for (std::size_t column = 0; column < block.tangent_width; ++column) {
+          covariance_[(row + block.tangent_offset) * width + column + block.tangent_offset] =
+            covariance[row * block.tangent_width + column];
+        }
+      }
+    }
+    return {state_, covariance_, time, result};
+  }
+
+  const FieldLayout & state_layout() const {return state_layout_;}
+  const FieldLayout & input_layout() const {return input_layout_;}
+  const std::vector<FieldLayout> & measurement_layouts() const {return measurement_layouts_;}
+  std::pair<const std::string &, std::uint32_t> measurement_port(std::size_t index) const
+  {
+    const auto [block, port] = measurements_.at(index);
+    return {blocks_[block].name, port};
+  }
+
+private:
+  struct Block
+  {
+    Block(const rpp::ComponentContext & context, const std::string & name, std::size_t offset,
+      std::size_t tangent, std::size_t size, std::size_t width)
+    : binding(context, name), name(name), state_offset(offset), tangent_offset(tangent),
+      tangent_width(width),
+      state(size), covariance(width * width)
+    {}
+
+    LocalizationEstimatorBinding binding;
+    std::string name;
+    std::size_t state_offset, tangent_offset, tangent_width;
+    rpp::List<double> state, covariance;
+  };
+
+  static bool success(std::uint8_t status)
+  {return status == c::CODE_OK || status == c::CODE_LIMITED;}
+
+  Estimate failure(std::uint8_t status) const {return {empty_, empty_, 0, status};}
+
+  bool valid_covariance(rpp::ListConst<double> covariance) const
+  {
+    const auto width = state_layout_.tangent_size();
+    if (covariance.size() != width * width) {return false;}
+    for (const auto & row : blocks_) {
+      for (const auto & column : blocks_) {
+        if (row.tangent_offset == column.tangent_offset) {continue;}
+        for (std::size_t y = 0; y < row.tangent_width; ++y) {
+          for (std::size_t x = 0; x < column.tangent_width; ++x) {
+            if (covariance[(y + row.tangent_offset) * width + x + column.tangent_offset] != 0.0) {
+              return false;
+            }
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  void copy_covariance(Block & block, rpp::ListConst<double> covariance) const
+  {
+    const auto width = state_layout_.tangent_size();
+    for (std::size_t row = 0; row < block.tangent_width; ++row) {
+      for (std::size_t column = 0; column < block.tangent_width; ++column) {
+        block.covariance[row * block.tangent_width + column] =
+          covariance[(row + block.tangent_offset) * width + column + block.tangent_offset];
+      }
+    }
+  }
+
+  std::uint8_t set_state(rpp::ListConst<double> state, rpp::ListConst<double> covariance,
+    std::uint64_t time, bool activate_after, bool reset_existing)
+  {
+    if (blocks_.size() == 1) {
+      auto & binding = blocks_.front().binding;
+      return reset_existing ? binding.reset(state, covariance, time, activate_after) :
+             binding.initialize(state, covariance, time, activate_after);
+    }
+    if (state.size() != state_layout_.size() || !state_layout_.valid_row(state) ||
+      !valid_covariance(covariance))
+    {
+      return c::CODE_INVALID_INPUT;
+    }
+    if (reset_existing && !deactivate()) {return c::CODE_NOT_READY;}
+    auto result = c::CODE_OK;
+    for (auto & block : blocks_) {
+      for (std::size_t axis = 0; axis < block.state.size(); ++axis) {
+        block.state[axis] = state[block.state_offset + axis];
+      }
+      copy_covariance(block, covariance);
+      const auto code = reset_existing ?
+        block.binding.reset(block.state, block.covariance, time, false) :
+        block.binding.initialize(block.state, block.covariance, time, false);
+      if (!success(code)) {
+        consistent_ = false;
+        return code;
+      }
+      if (code == c::CODE_LIMITED) {result = code;}
+    }
+    consistent_ = true;
+    return !activate_after || activate() ? result : c::CODE_NOT_READY;
+  }
+
+  const rpp::ComponentContext & context_;
+  const std::optional<std::string> selected_;
+  std::vector<Block> blocks_;
+  std::vector<std::pair<std::size_t, std::uint32_t>> measurements_;
+  FieldLayout state_layout_, input_layout_;
+  std::vector<FieldLayout> measurement_layouts_;
+  rpp::List<double> state_, covariance_, empty_;
+  bool prepared_{false}, consistent_{true};
 };
 }  // namespace rpp_localization

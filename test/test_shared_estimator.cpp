@@ -197,7 +197,8 @@ TEST(SharedEstimator, ScriptRoutesReorderedMeasurementsAndTheirCovarianceForEith
     auto runtime = builder.build_script({rpp::LibraryScript{"rpp_localization", "localization_generic"},
       std::optional<std::string>{configuration}, std::nullopt});
     ASSERT_TRUE(runtime.configure().success);
-    const auto& child = runtime.get_context().get_subcomponent_context("estimator");
+    const auto& child = runtime.get_context().get_subcomponent_context("estimator",
+      configuration == "ekf" ? "DefaultEkfEstimator" : "DefaultUkfEstimator");
     auto estimator = child.get_instance<rpp_interfaces::Estimator>();
     auto description = estimator->getDesc().as_struct();
     ASSERT_EQ(description.state.fields.size(), 15u);
@@ -235,6 +236,130 @@ TEST(SharedEstimator, ScriptRoutesReorderedMeasurementsAndTheirCovarianceForEith
   }
 }
 
+TEST(SharedEstimator, NamedEstimatorsInOneScriptMaintainIndependentState)
+{
+  rpp::RppDataManager manager(rpp::RPP_HOME, RPP_LOCALIZATION_SOURCE_DIR);
+  rpp::ComponentRuntimeBuilder builder(manager, rpp::ClockOptions(rpp::RPP_CLOCK_MOCK));
+  const std::string source_dir = RPP_LOCALIZATION_SOURCE_DIR;
+  rpp::ScriptRequest request{};
+  request.source.emplace<rpp::ScriptDescriptionPath>().path =
+    source_dir + "/test/data/overlapping_estimators.json";
+  request.parts_folder = source_dir + "/.rppws/parts";
+  auto runtime = builder.build_script(request);
+  const auto configured = runtime.configure();
+  ASSERT_TRUE(configured.success) << configured.message;
+
+  const auto & context = runtime.get_context();
+  rpp_localization::GenericLocalizationScript combined(context);
+  EXPECT_THROW(combined.prepare(), std::invalid_argument);
+  rpp_localization::GenericLocalizationScript ekf(context, std::string("DefaultEkfEstimator"));
+  rpp_localization::GenericLocalizationScript ukf(context, std::string("DefaultUkfEstimator"));
+  ekf.prepare();
+  ukf.prepare();
+  auto ekf_initial = values(15);
+  auto ukf_initial = values(15);
+  ekf_initial[0] = 2.0;
+  ukf_initial[0] = 7.0;
+  auto initial_covariance = covariance(15, 0.01);
+  ASSERT_EQ(ekf.initialize(ekf_initial, initial_covariance, 0), c::CODE_OK);
+  ASSERT_EQ(ukf.initialize(ukf_initial, initial_covariance, 0), c::CODE_OK);
+  ASSERT_TRUE(ekf.is_active());
+  ASSERT_TRUE(ukf.is_active());
+
+  auto [ekf_state, ekf_covariance, ekf_time, ekf_code] = ekf.estimate();
+  auto [ukf_state, ukf_covariance, ukf_time, ukf_code] = ukf.estimate();
+  ASSERT_EQ(ekf_code, c::CODE_OK);
+  ASSERT_EQ(ukf_code, c::CODE_OK);
+  EXPECT_DOUBLE_EQ(ekf_state[0], 2.0);
+  EXPECT_DOUBLE_EQ(ukf_state[0], 7.0);
+  EXPECT_EQ(ekf_covariance.size(), 225u);
+  EXPECT_EQ(ukf_covariance.size(), 225u);
+  EXPECT_EQ(ekf_time, 0u);
+  EXPECT_EQ(ukf_time, 0u);
+  ASSERT_TRUE(ekf.deactivate());
+  EXPECT_TRUE(ukf.is_active());
+  ASSERT_TRUE(ukf.deactivate());
+}
+
+TEST(SharedEstimator, EstimatorConfigurationRejectsTwoModelsWritingTheSameField)
+{
+  rpp::RppDataManager manager(rpp::RPP_HOME, RPP_LOCALIZATION_SOURCE_DIR);
+  rpp::ComponentRuntimeBuilder builder(manager, rpp::ClockOptions(rpp::RPP_CLOCK_MOCK));
+  builder.set_parameter_overrides({
+    {"rpp_localization::NavigationModel", {{"resource", std::string("base")}}}
+  });
+  auto runtime = builder.build_script({rpp::LibraryScript{"rpp_localization", "localization_generic"},
+    std::optional<std::string>{"combined"}, std::nullopt});
+  const auto configured = runtime.configure();
+  EXPECT_FALSE(configured.success);
+  EXPECT_NE(configured.message.find("base.x"), std::string::npos);
+  EXPECT_NE(configured.message.find("SecondaryUkfEstimatorModel"), std::string::npos);
+  EXPECT_NE(configured.message.find("PayloadUkfEstimatorModel"), std::string::npos);
+}
+
+TEST(SharedEstimator, ScriptPublishesOneBlockDiagonalEstimateForDisjointStates)
+{
+  rpp::RppDataManager manager(rpp::RPP_HOME, RPP_LOCALIZATION_SOURCE_DIR);
+  rpp::ComponentRuntimeBuilder builder(manager, rpp::ClockOptions(rpp::RPP_CLOCK_MOCK));
+  auto runtime = builder.build_script({rpp::LibraryScript{"rpp_localization", "localization_generic"},
+    std::optional<std::string>{"combined"}, std::nullopt});
+  const auto configured = runtime.configure();
+  ASSERT_TRUE(configured.success) << configured.message;
+
+  rpp_localization::GenericLocalizationScript script(runtime.get_context());
+  script.prepare();
+  constexpr std::size_t width = 45;
+  constexpr std::size_t secondary = 15;
+  constexpr std::size_t payload = 30;
+  ASSERT_EQ(script.state_layout().size(), width);
+  ASSERT_EQ(script.measurement_layouts().size(), 3u);
+  EXPECT_EQ(script.state_layout().fields()[0].name, "base.x");
+  EXPECT_EQ(script.state_layout().fields()[secondary].name, "secondary.x");
+  EXPECT_EQ(script.state_layout().fields()[payload].name, "payload.x");
+  auto initial = values(width);
+  initial[0] = 2.0;
+  initial[secondary] = 7.0;
+  initial[payload] = 11.0;
+  auto initial_covariance = covariance(width, 0.1);
+  initial_covariance[secondary] = initial_covariance[secondary * width] = 0.01;
+  EXPECT_EQ(script.initialize(initial, initial_covariance, 0), c::CODE_INVALID_INPUT);
+  initial_covariance[secondary] = initial_covariance[secondary * width] = 0.0;
+  initial_covariance[secondary * width + secondary] = 0.2;
+  // The secondary and payload models use the same UKF and retain their correlation.
+  initial_covariance[secondary * width + payload] = 0.03;
+  initial_covariance[payload * width + secondary] = 0.03;
+  ASSERT_EQ(script.initialize(initial, initial_covariance, 0), c::CODE_OK);
+  auto input = values(0);
+  auto process_noise = covariance(width, 0.0);
+  ASSERT_EQ(script.predict(input, process_noise, 10, 10, 0), c::CODE_OK);
+  auto [state, combined_covariance, time, status] = script.estimate();
+  ASSERT_EQ(status, c::CODE_OK);
+  EXPECT_EQ(time, 10u);
+  EXPECT_NEAR(state[0], 2.0, 1e-8);
+  EXPECT_NEAR(state[secondary], 7.0, 1e-8);
+  EXPECT_NEAR(state[payload], 11.0, 1e-8);
+  EXPECT_NEAR(combined_covariance[0], 0.1, 1e-8);
+  EXPECT_NEAR(combined_covariance[secondary * width + secondary], 0.2, 1e-8);
+  EXPECT_NEAR(combined_covariance[secondary * width + payload], 0.03, 1e-8);
+  EXPECT_DOUBLE_EQ(combined_covariance[secondary], 0.0);
+  EXPECT_DOUBLE_EQ(combined_covariance[secondary * width], 0.0);
+
+  auto measurement = values(15);
+  for (std::size_t axis = 0; axis < measurement.size(); ++axis) {
+    measurement[axis] = state[payload + axis];
+  }
+  measurement[0] = 12.0;
+  auto measurement_covariance = covariance(15, 0.05);
+  ASSERT_EQ(script.correct(2, measurement, measurement_covariance, time), c::CODE_OK);
+  auto [corrected, corrected_covariance, corrected_time, corrected_status] = script.estimate();
+  ASSERT_EQ(corrected_status, c::CODE_OK);
+  EXPECT_EQ(corrected_time, time);
+  EXPECT_NEAR(corrected[0], 2.0, 1e-8);
+  EXPECT_GT(corrected[secondary], 7.0);
+  EXPECT_GT(corrected[payload], 11.0);
+  EXPECT_DOUBLE_EQ(corrected_covariance[secondary], 0.0);
+}
+
 TEST(SharedEstimator, OneScriptUsesAStableEstimatorWhileItsReplicaReplaysAndChangesRoles)
 {
   for (const std::string configuration : {"ekf", "ukf"}) {
@@ -244,7 +369,10 @@ TEST(SharedEstimator, OneScriptUsesAStableEstimatorWhileItsReplicaReplaysAndChan
     auto runtime = builder.build_script({rpp::LibraryScript{"rpp_localization", "localization_generic"},
       std::optional<std::string>{configuration}, std::nullopt});
     ASSERT_TRUE(runtime.configure().success);
-    auto estimator = runtime.get_context().get_subcomponent_context("estimator").get_instance<rpp_interfaces::Estimator>();
+    const auto& context = runtime.get_context();
+    const auto name = rpp_localization::GenericLocalizationScript::estimator_name(context);
+    auto estimator = context.get_subcomponent_context("estimator", name)
+      .get_instance<rpp_interfaces::Estimator>();
     rpp_localization::estimation::ReplayDriver replay;
     replay.prepare(runtime, manager, true, 16);
     rpp_localization::GenericLocalizationScript script(runtime.get_context());
@@ -267,7 +395,8 @@ TEST(SharedEstimator, OneScriptUsesAStableEstimatorWhileItsReplicaReplaysAndChan
     ASSERT_TRUE(replay.service(16)); ASSERT_TRUE(replay.adopt());
     auto [state, result_p, time, code] = script.estimate();
     ASSERT_EQ(code, c::CODE_OK); EXPECT_EQ(time, 30u); EXPECT_GT(state[0], before + 0.01);
-    EXPECT_EQ(runtime.get_context().get_subcomponent_context("estimator").get_instance<rpp_interfaces::Estimator>().get(), estimator.get());
+    EXPECT_EQ(context.get_subcomponent_context("estimator", name)
+      .get_instance<rpp_interfaces::Estimator>().get(), estimator.get());
     EXPECT_EQ(replay.phase(), rpp_localization::estimation::AsyncReplay::Phase::Idle);
     const double corrected = state[0];
     ASSERT_TRUE(script.deactivate()); ASSERT_TRUE(script.activate());
@@ -303,7 +432,10 @@ TEST(SharedEstimator, RosReplayModeDoesNotConstructAReplicaWhenHistoryIsDisabled
     auto runtime = builder.build_script({rpp::LibraryScript{"rpp_localization", "localization_generic"},
       std::optional<std::string>{configuration}, std::nullopt});
     ASSERT_TRUE(runtime.configure().success);
-    auto estimator = runtime.get_context().get_subcomponent_context("estimator").get_instance<rpp_interfaces::Estimator>();
+    const auto& context = runtime.get_context();
+    auto estimator = context.get_subcomponent_context(
+      "estimator", rpp_localization::GenericLocalizationScript::estimator_name(context))
+      .get_instance<rpp_interfaces::Estimator>();
     const auto* shared = dynamic_cast<const e::SharedEstimatorBase<false>*>(estimator.get());
     ASSERT_NE(shared, nullptr); EXPECT_FALSE(shared->replay_enabled());
     e::ReplayDriver replay;

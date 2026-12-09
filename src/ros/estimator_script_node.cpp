@@ -1,7 +1,11 @@
 #include <rpp_localization/ros/estimator_script_node.hpp>
 #include <rpp_localization/ros/navigation_interface.hpp>
+#include <rpp_plugin_types/rpp_interfaces/Model.hpp>
+#include <rpp_ros2/script_graph.hpp>
+#include <rpp_ros2/ros_source_endpoint.hpp>
 
 #include <ament_index_cpp/get_package_share_path.hpp>
+#include <algorithm>
 #include <map>
 #if defined(__linux__)
 #include <pthread.h>
@@ -49,9 +53,10 @@ EstimatorScriptNode::EstimatorScriptNode(const rclcpp::NodeOptions& options, Est
   h::parameter(*this, "initial_state", std::vector<double>{});
   h::parameter(*this, "initial_covariance", std::vector<double>{});
   h::parameter(*this, "process_noise_density", std::vector<double>{});
-  layout_publisher_ = create_publisher<messages::EstimatorLayout>("~/layout", rclcpp::QoS(1).transient_local());
   estimate_publisher_ = create_publisher<Estimate>("~/estimate", rclcpp::QoS(10));
-  state_publisher_ = create_publisher<messages::NumericSample>("~/state", rclcpp::QoS(10));
+  if (h::parameter(*this, "publish_numeric_state", true)) {
+    state_publisher_ = create_publisher<messages::NumericSample>("~/state", rclcpp::QoS(10));
+  }
   status_publisher_ = create_publisher<messages::EstimatorStatus>("~/status", rclcpp::QoS(1).transient_local());
   adapter_runtime_ = rpp_ros2::bind_adapter_runtime(*this,
     h::parameter<std::string>(*this, "adapter_runtime_group", "default"));
@@ -77,6 +82,7 @@ EstimatorScriptNode::EstimatorScriptNode(const rclcpp::NodeOptions& options, Est
       }
       status(submit_input(message->values, *stamp, message->input_dt_ns));
     });
+  publish_layout();
   reset_service_ = create_service<rpp_ros_interfaces::srv::ResetEstimate>("~/reset",
     [this](rpp_ros_interfaces::srv::ResetEstimate::Request::SharedPtr request,
       rpp_ros_interfaces::srv::ResetEstimate::Response::SharedPtr response) {reset(*request, *response);});
@@ -160,21 +166,21 @@ void EstimatorScriptNode::build_runtime()
   const auto workspace = h::parameter<std::string>(*this, "rpp_workspace", "");
   data_manager_ = std::make_unique<rpp::RppDataManager>(rpp::RPP_HOME,
     workspace.empty() ? ament_index_cpp::get_package_share_path(library).string() : workspace);
+  const auto settings = data_manager_->resolve_script_runtime_settings(
+    library, name, configuration, get_namespace());
+  layout_source_ = settings.namespace_name == "/" ?
+    settings.interface_prefix.substr(1) : settings.interface_prefix;
+  const auto layout_topic = settings.namespace_name == "/" ?
+    "/rpp_layout" : settings.namespace_name + "/rpp_layout";
+  layout_publisher_ = create_publisher<messages::ScriptGraph>(
+    layout_topic, rclcpp::QoS(1).transient_local());
   rpp::ConcurrentComponentRuntimeBuilder builder(*data_manager_, rpp::ClockOptions{}, true);
   builder.set_slot_manager_logger_name(h::parameter<std::string>(
     *this, "slot_manager_logger_name", defaults_.slot_manager_logger_name));
   runtime_ = std::make_unique<rpp::ConcurrentScriptRuntime>(builder.build_script({
     rpp::LibraryScript{library, name}, configuration.empty() ? std::nullopt :
       std::optional<std::string>{configuration}, std::nullopt, std::string(get_namespace())}));
-  if (!runtime_->get_context().is_native_subcomponent("estimator")) {
-    throw std::invalid_argument("The numeric worker requires a native estimator; RPC belongs outside the hot path");
-  }
   runtime_->configure().require_success("Estimator script configuration");
-  const auto path = data_manager_->get_script_description_path_from_library(library, name);
-  const auto description = data_manager_->load_script_description(path);
-  const auto& assignments = description.get_components(configuration.empty() ? std::nullopt :
-    std::optional<std::string>{configuration}).at("estimator");
-  if (assignments.size() == 1) {replay_plugin_hint_ = assignments.front().plugin_name;}
   script_ = std::make_unique<GenericLocalizationScript>(runtime_->get_context());
 }
 
@@ -183,11 +189,15 @@ void EstimatorScriptNode::prepare()
   // Constructor or management thread only, with the worker paused.
   cancel_replay(); replay_estimate_pending_ = false;
   configured_ = initialized_ = primed_ = false;
-  if (!runtime_->get_context().is_native_subcomponent("estimator")) {
-    throw std::invalid_argument("The numeric worker requires a native estimator");
+  const auto & context = runtime_->get_context();
+  const auto estimators = GenericLocalizationScript::estimator_names(context);
+  for (const auto & name : estimators) {
+    if (!context.is_native_subcomponent("estimator", name)) {
+      throw std::invalid_argument("The numeric worker requires native estimator '" + name + "'");
+    }
   }
-  replay_driver_.prepare(*runtime_, *data_manager_, replay_on_ros_, replay_capacity_, replay_plugin_hint_);
   script_->prepare();
+  replay_driver_.prepare(*runtime_, *data_manager_, replay_on_ros_, replay_capacity_, estimators);
   const auto& state = script_->state_layout(); const auto n = state.tangent_size();
   const auto square = h::covariance_size(state);
   initial_state_.resize(state.size()); reset_state_.resize(state.size());
@@ -207,8 +217,7 @@ void EstimatorScriptNode::prepare()
   input_ready_ = input_.empty(); input_time_ = input_dt_ = 0;
   pending_measurements_.clear();
   ports_.clear(); ports_.reserve(script_->measurement_layouts().size());
-  messages::EstimatorLayout description;
-  description.revision = ++revision_; description.state = h::describe(state); description.inputs = h::describe(script_->input_layout());
+  ++revision_;
   std::size_t maximum_width = std::max(state.size(), input_.size()), maximum_square = square;
   for (const auto& layout : script_->measurement_layouts()) {
     Port port; port.values.resize(layout.size()); port.covariance.resize(h::covariance_size(layout));
@@ -223,7 +232,7 @@ void EstimatorScriptNode::prepare()
       }
     }
     maximum_width = std::max(maximum_width, layout.size()); maximum_square = std::max(maximum_square, port.covariance.size());
-    ports_.push_back(std::move(port)); description.measurements.push_back(h::describe(layout));
+    ports_.push_back(std::move(port));
   }
   // Bound aggregate transport storage before allocating the ring.
   if (maximum_width + maximum_square > 16 * 1024 * 1024 / (queue_capacity_ + 1)) {
@@ -237,19 +246,19 @@ void EstimatorScriptNode::prepare()
   worker_estimate_.state.resize(state.size()); worker_estimate_.covariance.resize(square);
   state_routes_.clear();
   auto next_definitions = state_interface_definitions_;
-  std::map<std::string, std::vector<rpp_interfaces::Field>> resources;
-  for (const auto& field : state.fields()) {resources[field.resource.empty() ? field.name : field.resource].push_back(field);}
-  for (auto& [resource, fields] : resources) {
-    const rpp_interfaces::FieldLayout subset(std::move(fields));
-    auto existing = next_definitions.find(resource);
-    if (existing == next_definitions.end()) {existing = next_definitions.emplace(resource, subset).first;}
-    else if (existing->second.size() != subset.size() || !rpp_interfaces::validate_required_fields(subset, existing->second)) {
-      throw std::invalid_argument("Cannot redefine published numeric interface '" + resource + "'");
+  if (state_publisher_) {
+    std::map<std::string, std::vector<rpp_interfaces::Field>> resources;
+    for (const auto& field : state.fields()) {resources[field.resource.empty() ? field.name : field.resource].push_back(field);}
+    for (auto& [resource, fields] : resources) {
+      const rpp_interfaces::FieldLayout subset(std::move(fields));
+      auto existing = next_definitions.find(resource);
+      if (existing == next_definitions.end()) {existing = next_definitions.emplace(resource, subset).first;}
+      else if (existing->second.size() != subset.size() || !rpp_interfaces::validate_required_fields(subset, existing->second)) {
+        throw std::invalid_argument("Cannot redefine published numeric interface '" + resource + "'");
+      }
+      StateRoute route; route.message.interface_name = resource; route.message.values.resize(subset.size());
+      route.indices = rpp_interfaces::field_route(state, existing->second); state_routes_.push_back(std::move(route));
     }
-    StateRoute route; route.message.interface_name = resource; route.message.values.resize(subset.size());
-    route.indices = rpp_interfaces::field_route(state, existing->second); state_routes_.push_back(std::move(route));
-    messages::NumericInterface published; published.name = resource; published.layout = h::describe(existing->second);
-    description.state_interfaces.push_back(std::move(published));
   }
   const auto current = now().nanoseconds();
   const std::uint64_t initial_time = ports_.empty() && current >= 0 ? static_cast<std::uint64_t>(current) : 0;
@@ -257,13 +266,132 @@ void EstimatorScriptNode::prepare()
   if (!h::success(code)) {throw std::invalid_argument("Estimator rejected the initial state or covariance");}
   state_interface_definitions_ = std::move(next_definitions);
   configured_ = true; routes_dirty_ = false; time_ = initial_time; epoch_start_ = initial_time;
-  estimator_instance_id_ = runtime_->get_context().get_subcomponent_context("estimator").get_instance_id();
+  estimator_instance_ids_ = estimator_instances();
   initialized_ = ports_.empty();
   for (std::size_t index = 0; index < initial_state_.size(); ++index) {worker_estimate_.state[index] = initial_state_[index];}
   for (std::size_t index = 0; index < initial_covariance_.size(); ++index) {worker_estimate_.covariance[index] = initial_covariance_[index];}
-  layout_publisher_->publish(description);
   measurement_sources_dirty_ = true;
   if (navigation_) {navigation_->accept_layout();}
+}
+
+void EstimatorScriptNode::publish_layout() try
+{
+  using Port = messages::NumericPort;
+  using Writer = rpp_ros2::ScriptGraphWriter<messages::ScriptGraph>;
+  messages::ScriptGraph description;
+  description.source = layout_source_;
+  description.revision = revision_;
+  Writer graph(description);
+  const auto & context = runtime_->get_context();
+  const auto put = [&](const std::string & owner, const std::string & name,
+    std::uint8_t direction, const auto & fields, const std::string & role)
+    {
+      graph.port(owner, name, name, direction, rpp_interfaces::FieldLayout(fields)).role = role;
+    };
+  std::map<std::string, rpp_interfaces::FieldLayout> estimates, inputs;
+  rpp_ros2::add_script_components(description, context,
+    [&](const rpp::SubcomponentContext & child, const messages::ScriptComponent & entry) {
+      const auto state = child.get_state();
+      if (state != rpp::LifecycleState::INACTIVE && state != rpp::LifecycleState::ACTIVE) {return;}
+      if (child.get_plugin_type() == "rpp_interfaces::Model") {
+        const auto model = child.get_instance<rpp_interfaces::Model>()->getDesc().as_struct();
+        put(entry.id, "state", Port::DIRECTION_INPUT, model.state.fields, "state");
+        if (!model.inputs.fields.empty()) {
+          put(entry.id, "input", Port::DIRECTION_INPUT, model.inputs.fields, "prediction_input");
+        }
+        put(entry.id, "prediction", Port::DIRECTION_OUTPUT, model.prediction.fields, "prediction");
+        put(entry.id, "observation", Port::DIRECTION_OUTPUT, model.observations.fields, "observation");
+      } else if (child.get_plugin_type() == "rpp_interfaces::Estimator") {
+        const auto estimator = child.get_instance<rpp_interfaces::Estimator>()->getDesc().as_struct();
+        put(entry.id, "estimate", Port::DIRECTION_OUTPUT, estimator.state.fields, "state");
+        if (!estimator.inputs.fields.empty()) {
+          put(entry.id, "input", Port::DIRECTION_INPUT, estimator.inputs.fields, "prediction_input");
+        }
+        for (std::size_t index = 0; index < estimator.measurements.size(); ++index) {
+          put(entry.id, "measurement_" + std::to_string(index), Port::DIRECTION_INPUT,
+            estimator.measurements[index].fields, "measurement");
+        }
+        if (std::find(estimator_instance_ids_.begin(), estimator_instance_ids_.end(),
+          child.get_instance_id()) != estimator_instance_ids_.end())
+        {
+          estimates.emplace(entry.id, rpp_interfaces::FieldLayout(estimator.state.fields));
+          inputs.emplace(entry.id, rpp_interfaces::FieldLayout(estimator.inputs.fields));
+        }
+      } else if (child.get_plugin_type() == "rpp_interfaces::SignalSource") {
+        const auto source = child.get_instance<rpp_interfaces::SignalSource>();
+        put(entry.id, "sample", Port::DIRECTION_OUTPUT, source->getDesc().as_struct().fields, "measurement");
+        if (const auto endpoint = std::dynamic_pointer_cast<rpp_ros2::RosSourceEndpoint>(source)) {
+          const auto topic = endpoint->source_topic();
+          if (!topic.empty()) {
+            graph.port(entry.id, "ros", "ROS message", Port::DIRECTION_INPUT);
+            const auto type = endpoint->source_topic_type();
+            const auto key = "ros_input" + topic + ":" + type;
+            const auto id = Writer::id("", key);
+            if (!graph.has_port(id)) {
+              graph.port("", key, topic, Port::DIRECTION_INPUT, {}, topic, type);
+            }
+            graph.bind(id, Writer::id(entry.id, "ros"));
+          }
+        }
+      }
+    });
+
+  if (!estimates.empty()) {
+    const auto & input = script_->input_layout();
+    const auto & state = script_->state_layout();
+    graph.port("", "estimate", "estimate", Port::DIRECTION_OUTPUT, state,
+      estimate_publisher_->get_topic_name(), "rpp_ros_interfaces/msg/EstimatorEstimate").role = "state";
+    if (input.size()) {
+      graph.port("", "input", "input", Port::DIRECTION_INPUT, input,
+        input_subscription_->get_topic_name(), "rpp_ros_interfaces/msg/EstimatorInput").role = "prediction_input";
+      for (const auto & [owner, fields] : inputs) {
+        if (fields.size()) {
+          graph.bind(Writer::id("", "input"), Writer::id(owner, "input"), {},
+            rpp_interfaces::field_route(input, fields));
+        }
+      }
+    }
+    const auto state_indices = rpp_interfaces::field_route(state, state);
+    for (const auto & [owner, fields] : estimates) {
+      graph.bind_shared(Writer::id(owner, "estimate"), rpp_interfaces::field_route(state, fields),
+        Writer::id("", "estimate"), state_indices);
+    }
+    for (const auto & binding : measurement_sources_) {
+      const auto source = rpp_ros2::layout_component_id("signal_source", binding.name);
+      for (const auto & target : binding.targets) {
+        const auto [name, port] = script_->measurement_port(target.port);
+        const auto estimator = rpp_ros2::layout_component_id("estimator", name);
+        graph.bind(Writer::id(source, "sample"),
+          Writer::id(estimator, "measurement_" + std::to_string(port)), {}, target.value_route);
+      }
+    }
+    for (const auto & route : state_routes_) {
+      const auto & name = route.message.interface_name;
+      const auto key = "state/" + name;
+      graph.port("", key, name, Port::DIRECTION_OUTPUT, state_interface_definitions_.at(name),
+        state_publisher_->get_topic_name(), "rpp_ros_interfaces/msg/NumericSample").role = "state";
+      for (const auto & [owner, fields] : estimates) {
+        graph.bind_shared(Writer::id(owner, "estimate"), rpp_interfaces::field_route(state, fields),
+          Writer::id("", key), route.indices);
+      }
+    }
+    if (navigation_) {
+      if (auto projection = navigation_->control_state_port()) {
+        const auto id = projection->id;
+        description.ports.push_back(std::move(*projection));
+        for (const auto & [owner, fields] : estimates) {
+          if (navigation_->contributes_to_control_state(rpp_interfaces::field_route(state, fields))) {
+            graph.bind(Writer::id(owner, "estimate"), id);
+          }
+        }
+      }
+    }
+  }
+  layout_publisher_->publish(description);
+  layout_dirty_ = false;
+} catch (const std::exception & error) {
+  layout_dirty_ = false;
+  RCLCPP_WARN(get_logger(), "Could not publish ScriptGraph: %s", error.what());
 }
 
 std::uint8_t EstimatorScriptNode::begin(std::uint64_t time, std::optional<std::uint32_t> measurement)
@@ -610,6 +738,7 @@ void EstimatorScriptNode::reset(const rpp_ros_interfaces::srv::ResetEstimate::Re
 
 void EstimatorScriptNode::slot_changed(const rpp_ros2::SlotOperation& operation)
 {
+  layout_dirty_ = true;
   if (operation.slot == "signal_source") {measurement_sources_dirty_ = true; return;}
   using Kind = rpp_ros2::SlotOperation::Kind;
   if (operation.kind == Kind::Configure || operation.kind == Kind::Reload || operation.kind == Kind::Switch) {
@@ -641,16 +770,27 @@ void EstimatorScriptNode::before_slot_operation(const rpp_ros2::SlotOperation& o
   }
 }
 
+std::vector<std::string> EstimatorScriptNode::estimator_instances() const
+{
+  const auto & context = runtime_->get_context();
+  std::vector<std::string> instances;
+  for (const auto & name : GenericLocalizationScript::estimator_names(context)) {
+    instances.push_back(context.get_subcomponent_context("estimator", name).get_instance_id());
+  }
+  return instances;
+}
+
 void EstimatorScriptNode::observe_estimator() noexcept
 {
   // A failed reload may still have replaced the component. Check identity after
   // every slot access, while paused, before any old native callback can resume.
-  std::string selected;
-  try {selected = runtime_->get_context().get_subcomponent_context("estimator").get_instance_id();}
+  std::vector<std::string> selected;
+  try {selected = estimator_instances();}
   catch (...) {}
-  if (selected == estimator_instance_id_) {return;}
-  estimator_instance_id_ = std::move(selected);
-  configured_ = initialized_ = false; routes_dirty_ = !estimator_instance_id_.empty();
+  if (selected == estimator_instance_ids_) {return;}
+  estimator_instance_ids_ = std::move(selected);
+  configured_ = initialized_ = false; routes_dirty_ = !estimator_instance_ids_.empty();
+  layout_dirty_ = true;
   replay_driver_ = {}; replay_ready_.store(false, std::memory_order_release);
   replay_estimate_pending_.store(false, std::memory_order_release);
   incoming_.reset(); outgoing_.reset(); ++epoch_;
@@ -661,11 +801,22 @@ void EstimatorScriptNode::tick()
   try {
     if (routes_dirty_) {
       ManagementPause pause(*this);
-      const auto& selected = runtime_->get_context().get_subcomponent_context("estimator");
-      if (selected.is_active() && !selected.deactivate().success) {
-        status(c::CODE_NOT_READY, "Cannot pause estimator for route preparation"); return;
+      const auto & context = runtime_->get_context();
+      for (const auto & name : GenericLocalizationScript::estimator_names(context)) {
+        const auto & selected = context.get_subcomponent_context("estimator", name);
+        if (selected.is_active() && !selected.deactivate().success) {
+          status(c::CODE_NOT_READY, "Cannot pause estimator '" + name + "' for route preparation");
+          return;
+        }
       }
       prepare();
+    }
+    if (measurement_sources_dirty_) {
+      prepare_measurement_sources();
+      layout_dirty_ = true;
+    }
+    if (layout_dirty_) {
+      publish_layout();
     }
     const auto current = now().nanoseconds();
     if (current < 0) {status(c::CODE_INVALID_INPUT, "Negative ROS time"); return;}
@@ -685,7 +836,6 @@ void EstimatorScriptNode::tick()
       if (navigation_) {navigation_->reset();}
     }
     previous_now_ = time;
-    if (measurement_sources_dirty_) {prepare_measurement_sources();}
     poll_measurements();
     publish_estimate(); status(worker_status_.load(std::memory_order_acquire));
   } catch (const std::exception& error) {

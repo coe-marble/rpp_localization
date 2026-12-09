@@ -1,0 +1,17 @@
+{
+  "Id": "e75f243f-0aaa-42ed-a7fe-2a558065acaf",
+  "Name": "SecondaryUkfEstimatorModel",
+  "PluginType": "rpp_interfaces::Model",
+  "PluginName": "rpp_localization::NavigationModel",
+  "Library": "rpp_localization",
+  "SubcomponentSpec": {},
+  "Subcomponents": {},
+  "ParentComponentInfo": {
+    "Id": "907438cb-7724-4689-a231-90ff9c6f4321",
+    "PluginType": "rpp_interfaces::Estimator",
+    "PluginName": "rpp_localization::Ukf",
+    "SlotName": "model",
+    "Library": "rpp_localization",
+    "IsLinked": false
+  }
+}

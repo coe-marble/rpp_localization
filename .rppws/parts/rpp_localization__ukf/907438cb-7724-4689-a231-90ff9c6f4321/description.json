@@ -1,0 +1,28 @@
+{
+  "Id": "907438cb-7724-4689-a231-90ff9c6f4321",
+  "Name": "SecondaryUkfEstimator",
+  "PluginType": "rpp_interfaces::Estimator",
+  "PluginName": "rpp_localization::Ukf",
+  "Library": "rpp_localization",
+  "SubcomponentSpec": {
+    "model": "List[rpp_interfaces::Model]"
+  },
+  "Subcomponents": {
+    "model": [{
+      "Id": "e75f243f-0aaa-42ed-a7fe-2a558065acaf",
+      "PluginType": "rpp_interfaces::Model",
+      "PluginName": "rpp_localization::NavigationModel",
+      "SlotName": "model",
+      "Library": "rpp_localization",
+      "IsLinked": false
+    }, {
+      "Id": "65d86b9c-45ee-42c1-8e32-1269a0ff2734",
+      "PluginType": "rpp_interfaces::Model",
+      "PluginName": "rpp_localization::NavigationModel",
+      "SlotName": "model",
+      "Library": "rpp_localization",
+      "IsLinked": false
+    }]
+  },
+  "ParentComponentInfo": null
+}

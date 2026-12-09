@@ -8,7 +8,7 @@ class UkfBase : public SharedEstimatorBase<CollectMetrics>
 public:
   using ParameterDescription = typename SharedEstimatorBase<CollectMetrics>::ParameterDescription;
   using FieldsDesc = typename SharedEstimatorBase<CollectMetrics>::FieldsDesc;
-  RPP_COMPONENTS({"model", "rpp_interfaces::Model"})
+  RPP_COMPONENTS({"model", "List[rpp_interfaces::Model]"})
   RPP_PARAMETERS(
     ParameterDescription::template create<std::vector<FieldsDesc>>("measurements", std::vector<FieldsDesc>{}),
     ParameterDescription::template create<std::vector<double>>("mahalanobis_thresholds", std::vector<double>{}),

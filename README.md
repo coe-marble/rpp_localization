@@ -64,13 +64,30 @@ prediction internally. The generic adapter exposes:
 
 | Topic/service | Type and meaning |
 | --- | --- |
-| `~/layout` | `EstimatorLayout`, transient: revision, state/input/observation fields, and stable resource interface orders |
+| `/<namespace>/rpp_layout` | Retained `ScriptGraph` with the script's revision, boundary ports, component ports, and prepared measurement bindings |
 | `~/input` | `EstimatorInput`: latest prepared input and its acquisition/slew times |
 | `~/estimate` | `EstimatorEstimate`: state and row-major tangent covariance in declared estimator order |
-| `~/state` | `NumericSample`, grouped by resource; exact value order is advertised in `layout.state_interfaces` |
+| `~/state` | Resource-grouped `NumericSample` stream with advertised field order. Enabled by default; set `publish_numeric_state=false` to omit the topic and its layout entries. |
 | `~/status` | `EstimatorStatus` |
 | `~/reset` | `ResetEstimate`, full posterior reset while the worker is paused |
 | `~/enable` | `std_srvs/SetBool`, execution and estimator lifecycle |
+
+The script's `estimator` list can contain multiple named estimators. Their state
+fields must be disjoint within the script. `~/estimate` publishes one state row
+in configured estimator order and one block-diagonal covariance. Initial, reset
+and process covariance use that same order and require zero cross-estimator
+blocks. Existing exclusive estimator slots retain their selected estimator
+behavior.
+
+An EKF or UKF can itself contain a `List[rpp_interfaces::Model]` in its `model`
+slot. Its models can read overlapping state fields, but a prediction field has
+one writer. Predictions use a common prior state and update their respective
+subspaces of one joint posterior. An estimator retains covariance between its
+own models. With no explicit measurement layouts, each model contributes its
+own observation layout as a measurement port.
+
+At the root namespace, the layout topic is `/rpp_layout`. Select the message
+whose `source` matches the namespace-qualified RPP runtime name.
 
 RPP slot-management services remain available through `rpp_ros2`. Resource
 interface names keep their field order and meaning throughout the node's
@@ -107,7 +124,8 @@ navigation interface. The `navigation_estimation` workspace loads
 `RosTwistWithCovarianceStampedMeasurementSource`, and `RosImuMeasurementSource` into its
 `signal_source` list slot. They work with navigation output disabled too.
 Localization matches each source's advertised fields, units, coordinate kinds,
-and frames to an estimator port, then prepares value and tangent-covariance routes.
+and frames to compatible estimator ports, then prepares value and
+tangent-covariance routes.
 
 Configure topics with `measurement_sources.<sensor>.topic`; an empty topic
 creates no sensor subscription. Each sensor also has `axes` (fifteen flags) and
@@ -139,8 +157,8 @@ world-to-body TF. Corrected duplicate timestamps publish only when
 `navigation.permit_corrected_publication=true`.
 
 `navigation.publish_control_state=true` additionally publishes
-`~/navigation/layout` (`NumericInterface`) and `~/navigation/state`
-(`NumericSample`). This explicit projection matches the shared
+`~/navigation/state` (`NumericSample`) and advertises it on the shared
+layout topic. This explicit projection matches the shared
 `get_navigation_state(resource, dimensions)` layout used by control:
 
 - 2D: position x/y, yaw, body velocity x/y, body yaw rate (6 values).

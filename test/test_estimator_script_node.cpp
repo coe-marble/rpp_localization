@@ -2,10 +2,11 @@
 #include <rpp_localization/ros/estimator_script_node.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
-#include <rpp_ros_interfaces/msg/numeric_interface.hpp>
+#include <rpp_ros_interfaces/msg/script_graph.hpp>
 #include <rpp_ros2/srv/reload_component.hpp>
 #include <rcl/time.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -94,6 +95,73 @@ TEST_F(EstimatorNodeTest, ReplayCatchesUpAndPublishesTheAdoptedStateAfterSimulat
   }
 }
 
+TEST_F(EstimatorNodeTest, LayoutShowsBothEstimatorsAndTheirModelChildren)
+{
+  rclcpp::NodeOptions options;
+  options.parameter_overrides({
+    {"rpp_workspace", std::string(RPP_LOCALIZATION_SOURCE_DIR)},
+    {"script_name", std::string("localization_generic")},
+    {"configuration", std::string("combined")},
+    {"expose_navigation_topics", false}
+  });
+  auto estimator = std::make_shared<rpp_localization::EstimatorScriptNode>(options);
+  auto peer = std::make_shared<rclcpp::Node>("layout_test_peer");
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(estimator);
+  executor.add_node(peer);
+  using ScriptGraph = rpp_ros_interfaces::msg::ScriptGraph;
+  ScriptGraph::ConstSharedPtr layout;
+  using Estimate = rpp_localization::EstimatorScriptNode::Estimate;
+  Estimate::ConstSharedPtr estimate;
+  auto subscription = peer->create_subscription<ScriptGraph>(
+    "/rpp_layout", rclcpp::QoS(1).transient_local(),
+    [&](ScriptGraph::ConstSharedPtr message) {layout = std::move(message);});
+  auto estimate_subscription = peer->create_subscription<Estimate>(
+    "/estimator_script/estimate", 10,
+    [&](Estimate::ConstSharedPtr message) {estimate = std::move(message);});
+  const auto deadline = std::chrono::steady_clock::now() + 10s;
+  while (!layout && std::chrono::steady_clock::now() < deadline) {
+    executor.spin_some();
+    std::this_thread::sleep_for(5ms);
+  }
+  ASSERT_TRUE(layout);
+  for (const std::string name : {"DefaultEkfEstimator", "SecondaryUkfEstimator"}) {
+    const auto component = std::find_if(
+      layout->components.begin(), layout->components.end(), [&](const auto & item) {
+        return item.name == name && item.parent_id.empty();
+      });
+    ASSERT_NE(component, layout->components.end());
+    const auto model_count = std::count_if(layout->components.begin(), layout->components.end(),
+      [&](const auto & item) {return item.parent_id == component->id;});
+    EXPECT_EQ(model_count, name == "SecondaryUkfEstimator" ? 2 : 1);
+    const auto output = std::find_if(
+      component->ports.begin(), component->ports.end(), [](const auto & item) {
+        return item.name == "estimate";
+      });
+    ASSERT_NE(output, component->ports.end());
+    EXPECT_TRUE(output->topic.empty());
+  }
+  const auto combined_output = std::find_if(
+    layout->ports.begin(), layout->ports.end(), [](const auto & item) {
+      return item.topic == "/estimator_script/estimate";
+    });
+  ASSERT_NE(combined_output, layout->ports.end());
+  EXPECT_EQ(combined_output->layout.value_count, 45u);
+  const auto time = static_cast<std::uint64_t>(estimator->now().nanoseconds());
+  ASSERT_EQ(estimator->submit_prediction({}, std::vector<double>(45 * 45, 0.0), time, 0, 0),
+    c::CODE_OK);
+  const auto estimate_deadline = std::chrono::steady_clock::now() + 10s;
+  while (!estimate && std::chrono::steady_clock::now() < estimate_deadline) {
+    executor.spin_some();
+    std::this_thread::sleep_for(5ms);
+  }
+  ASSERT_TRUE(estimate);
+  EXPECT_EQ(estimate->state.size(), 45u);
+  ASSERT_EQ(estimate->covariance.size(), 45u * 45u);
+  EXPECT_DOUBLE_EQ(estimate->covariance[15], 0.0);
+  EXPECT_DOUBLE_EQ(estimate->covariance[15 * 45], 0.0);
+}
+
 TEST_F(EstimatorNodeTest, WorkerPublishesNavigationAndControlProjectionAndAcceptsReset)
 {
   rclcpp::NodeOptions options;
@@ -112,15 +180,15 @@ TEST_F(EstimatorNodeTest, WorkerPublishesNavigationAndControlProjectionAndAccept
   executor.add_node(estimator); executor.add_node(peer);
   std::optional<nav_msgs::msg::Odometry> odometry;
   std::optional<rpp_ros_interfaces::msg::NumericSample> projection;
-  std::optional<rpp_ros_interfaces::msg::NumericInterface> layout;
+  std::optional<rpp_ros_interfaces::msg::ScriptGraph> layout;
   auto estimate_subscription = peer->create_subscription<nav_msgs::msg::Odometry>("odometry/filtered", 10,
     [&](nav_msgs::msg::Odometry::ConstSharedPtr value) {odometry = *value;});
   auto state_subscription = peer->create_subscription<rpp_ros_interfaces::msg::NumericSample>(
     "/estimator_script/navigation/state", 10,
     [&](rpp_ros_interfaces::msg::NumericSample::ConstSharedPtr value) {projection = *value;});
-  auto layout_subscription = peer->create_subscription<rpp_ros_interfaces::msg::NumericInterface>(
-    "/estimator_script/navigation/layout", rclcpp::QoS(1).transient_local(),
-    [&](rpp_ros_interfaces::msg::NumericInterface::ConstSharedPtr value) {layout = *value;});
+  auto layout_subscription = peer->create_subscription<rpp_ros_interfaces::msg::ScriptGraph>(
+    "/rpp_layout", rclcpp::QoS(1).transient_local(),
+    [&](rpp_ros_interfaces::msg::ScriptGraph::ConstSharedPtr value) {layout = *value;});
   auto publisher = peer->create_publisher<nav_msgs::msg::Odometry>("custom_odometry", 10);
   const auto spin_until = [&](const std::function<bool()>& ready, const std::function<void()>& send) {
     const auto end = std::chrono::steady_clock::now() + 10s;
@@ -149,11 +217,60 @@ TEST_F(EstimatorNodeTest, WorkerPublishesNavigationAndControlProjectionAndAccept
   ASSERT_EQ(projection->values.size(), 6u);
   EXPECT_EQ(projection->interface_name, "base");
   EXPECT_NEAR(projection->values[0], 2.0, 1e-8);
-  ASSERT_EQ(layout->layout.fields.size(), 4u);
-  EXPECT_EQ(layout->layout.fields[1].name, "base.orientation");
-  EXPECT_EQ(layout->layout.fields[1].coordinate_kind, c::COORDINATE_CONTINUOUS_ANGLE);
-  EXPECT_EQ(layout->layout.fields[0].frame_id, "map");
-  EXPECT_EQ(layout->layout.fields[0].child_frame_id, "base_link");
+  EXPECT_EQ(layout->source, "navigation_estimation");
+  EXPECT_EQ(layout->revision, estimator->layout_revision());
+  const auto estimator_component = std::find_if(
+    layout->components.begin(), layout->components.end(), [](const auto & component) {
+      return component.parent_id.empty() && component.plugin == "rpp_localization::Ekf";
+    });
+  ASSERT_NE(estimator_component, layout->components.end());
+  const auto model_component = std::find_if(
+    layout->components.begin(), layout->components.end(), [&](const auto & component) {
+      return component.parent_id == estimator_component->id &&
+             component.name == "DefaultEkfEstimatorModel";
+    });
+  ASSERT_NE(model_component, layout->components.end());
+  EXPECT_EQ(model_component->plugin, "rpp_localization::NavigationModel");
+  const auto model_port = [&](const std::string & role) {
+      return std::find_if(model_component->ports.begin(), model_component->ports.end(),
+               [&](const auto & item) {return item.role == role;});
+    };
+  const auto model_state = model_port("state");
+  const auto model_prediction = model_port("prediction");
+  ASSERT_NE(model_state, model_component->ports.end());
+  ASSERT_NE(model_prediction, model_component->ports.end());
+  EXPECT_EQ(model_state->direction, rpp_ros_interfaces::msg::NumericPort::DIRECTION_INPUT);
+  EXPECT_EQ(
+    model_prediction->direction, rpp_ros_interfaces::msg::NumericPort::DIRECTION_OUTPUT);
+  ASSERT_FALSE(model_prediction->layout.fields.empty());
+  for (const auto & predicted : model_prediction->layout.fields) {
+    EXPECT_TRUE(std::any_of(model_state->layout.fields.begin(), model_state->layout.fields.end(),
+      [&](const auto & field) {return field.name == predicted.name;})) << predicted.name;
+  }
+  const auto advertised_projection = std::find_if(
+    layout->ports.begin(), layout->ports.end(), [](const auto & interface) {
+      return interface.topic == "/estimator_script/navigation/state" && interface.name == "base";
+    });
+  ASSERT_NE(advertised_projection, layout->ports.end());
+  ASSERT_EQ(advertised_projection->layout.fields.size(), 4u);
+  EXPECT_EQ(advertised_projection->layout.fields[1].name, "base.orientation");
+  EXPECT_EQ(advertised_projection->layout.fields[1].coordinate_kind,
+      c::COORDINATE_CONTINUOUS_ANGLE);
+  EXPECT_EQ(advertised_projection->layout.fields[0].frame_id, "map");
+  EXPECT_EQ(advertised_projection->layout.fields[0].child_frame_id, "base_link");
+  const auto source_port = std::find_if(
+    layout->ports.begin(), layout->ports.end(), [](const auto & port) {
+      return port.topic == "/custom_odometry" && port.topic_type == "nav_msgs/msg/Odometry";
+    });
+  ASSERT_NE(source_port, layout->ports.end());
+  EXPECT_EQ(std::count_if(layout->bindings.begin(), layout->bindings.end(), [&](const auto & binding) {
+      return binding.from_port == source_port->id && binding.scope_component.empty();
+    }), 2);
+  EXPECT_TRUE(std::any_of(layout->bindings.begin(), layout->bindings.end(), [&](const auto & binding) {
+      return binding.to_port == advertised_projection->id &&
+             binding.from_port == estimator_component->id + "/estimate";
+    }));
+
 
   auto reset = peer->create_client<rpp_ros_interfaces::srv::ResetEstimate>("/estimator_script/reset");
   ASSERT_TRUE(spin_until([&] {return reset->service_is_ready();}, [] {}));

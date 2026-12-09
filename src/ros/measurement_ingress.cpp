@@ -25,25 +25,35 @@ void EstimatorScriptNode::prepare_measurement_sources(bool activate)
     binding.layout = rpp_interfaces::FieldLayout(source->getDesc().as_struct().fields);
     if (binding.layout.fields().empty()) {continue;}  // A disabled topic has no route.
     const auto& layouts = measurement_layouts();
-    const auto destination = std::find_if(layouts.begin(), layouts.end(), [&](const auto& layout) {
-      return layout.size() == binding.layout.size() && layout.tangent_size() == binding.layout.tangent_size() &&
-        rpp_interfaces::validate_required_fields(binding.layout, layout);
-    });
-    if (destination == layouts.end()) {
+    for (std::size_t port = 0; port < layouts.size(); ++port) {
+      const auto & destination = layouts[port];
+      if (destination.size() != binding.layout.size() ||
+        destination.tangent_size() != binding.layout.tangent_size() ||
+        !rpp_interfaces::validate_required_fields(binding.layout, destination))
+      {
+        continue;
+      }
+      auto & target = binding.targets.emplace_back();
+      target.port = static_cast<std::uint32_t>(port);
+      target.value_route = rpp_interfaces::field_route(binding.layout, destination);
+      std::vector<std::size_t> tangent_route;
+      for (const auto & field : destination.fields()) {
+        const auto source_field = rpp_interfaces::find_field(binding.layout, field.name).value();
+        const auto range = binding.layout.ranges()[source_field];
+        for (std::size_t axis = 0; axis < range.tangent_size; ++axis) {
+          tangent_route.push_back(range.tangent_offset + axis);
+        }
+      }
+      const auto width = tangent_route.size();
+      for (const auto row : tangent_route) {
+        for (const auto column : tangent_route) {
+          target.covariance_route.push_back(row * width + column);
+        }
+      }
+    }
+    if (binding.targets.empty()) {
       RCLCPP_ERROR(get_logger(), "Measurement source '%s' has no compatible estimator port", binding.name.c_str());
       continue;
-    }
-    binding.port = static_cast<std::uint32_t>(destination - layouts.begin());
-    binding.value_route = rpp_interfaces::field_route(binding.layout, *destination);
-    std::vector<std::size_t> tangent_route;
-    for (const auto& field : destination->fields()) {
-      const auto source_field = rpp_interfaces::find_field(binding.layout, field.name).value();
-      const auto range = binding.layout.ranges()[source_field];
-      for (std::size_t axis = 0; axis < range.tangent_size; ++axis) {tangent_route.push_back(range.tangent_offset + axis);}
-    }
-    const auto width = tangent_route.size();
-    for (const auto row : tangent_route) {
-      for (const auto column : tangent_route) {binding.covariance_route.push_back(row * width + column);}
     }
     measurement_sources_.push_back(std::move(binding));
     if (activate && !child.is_active()) {
@@ -124,19 +134,31 @@ void EstimatorScriptNode::poll_measurements()
   pending_measurements_.erase(pending_measurements_.begin(), consumed);
 }
 
-std::uint8_t EstimatorScriptNode::submit_pending_measurement(const PendingMeasurement& sample)
+std::uint8_t EstimatorScriptNode::submit_pending_measurement(PendingMeasurement& sample)
 {
-  const auto* binding = sample.source ? &measurement_sources_[*sample.source] : nullptr;
-  const auto port_index = binding ? binding->port : sample.port;
+  if (!sample.source) {return submit_measurement_target(sample, nullptr);}
+  const auto & binding = measurement_sources_[*sample.source];
+  for (; sample.next_target < binding.targets.size(); ++sample.next_target) {
+    const auto code = submit_measurement_target(sample, &binding.targets[sample.next_target]);
+    if (code == c::CODE_BUDGET_EXCEEDED) {return code;}
+    if (!h::success(code)) {status(code, "Measurement source '" + binding.name + "' was rejected");}
+  }
+  return c::CODE_OK;
+}
+
+std::uint8_t EstimatorScriptNode::submit_measurement_target(const PendingMeasurement& sample,
+  const MeasurementSourceBinding::Target* target)
+{
+  const auto port_index = target ? target->port : sample.port;
   // Shape and coordinate validity were checked at ingress. Native covariance
   // is validated while copying; generic owned snapshots were already validated.
   const auto copy_sample = [&](auto& values, auto& covariance) {
     for (std::size_t index = 0; index < sample.values.size(); ++index) {
-      values[index] = sample.values[binding ? binding->value_route[index] : index];
+      values[index] = sample.values[target ? target->value_route[index] : index];
     }
     for (std::size_t index = 0; index < sample.covariance.size(); ++index) {
-      const auto value = sample.covariance[binding ? binding->covariance_route[index] : index];
-      if (binding && !std::isfinite(value)) {return false;}
+      const auto value = sample.covariance[target ? target->covariance_route[index] : index];
+      if (target && !std::isfinite(value)) {return false;}
       covariance[index] = value;
     }
     return true;

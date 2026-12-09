@@ -1,0 +1,29 @@
+{
+  "ScriptName": "overlapping_estimators",
+  "ScriptLibrary": "rpp_localization",
+  "ScriptPath": "include/rpp_localization/estimation/localization_script.hpp",
+  "Language": "cpp",
+  "Spec": {
+    "estimator": "List[rpp_interfaces::Estimator]",
+    "signal_source": "List[rpp_interfaces::SignalSource]"
+  },
+  "Configurations": {
+    "overlapping": {
+      "Description": "Two estimators that both produce the base state",
+      "Components": {
+        "estimator": [
+          {
+            "Id": "33333333-3333-4333-8333-333333333333",
+            "PluginName": "rpp_localization::Ekf"
+          },
+          {
+            "Id": "44444444-4444-4444-8444-444444444444",
+            "PluginName": "rpp_localization::Ukf"
+          }
+        ],
+        "signal_source": []
+      }
+    }
+  },
+  "ActiveConfiguration": "overlapping"
+}

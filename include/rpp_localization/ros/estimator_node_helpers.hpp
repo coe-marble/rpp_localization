@@ -4,7 +4,6 @@
 #include <rpp_interfaces/signal_router.hpp>
 #include <rpp_localization/estimation/rpp_support.hpp>
 #include <rclcpp/rclcpp.hpp>
-#include <rpp_ros_interfaces/msg/numeric_layout.hpp>
 
 #include <cmath>
 #include <limits>
@@ -36,21 +35,6 @@ inline std::size_t covariance_size(const rpp_interfaces::FieldLayout& layout)
     throw std::invalid_argument("Covariance exceeds prepared buffer capacity");
   }
   return n * n;
-}
-inline rpp_ros_interfaces::msg::NumericLayout describe(const rpp_interfaces::FieldLayout& layout)
-{
-  rpp_ros_interfaces::msg::NumericLayout message;
-  message.value_count = static_cast<std::uint32_t>(layout.size());
-  for (std::size_t index = 0; index < layout.fields().size(); ++index) {
-    const auto& field = layout.fields()[index];
-    const auto range = layout.ranges()[index];
-    rpp_ros_interfaces::msg::NumericField output;
-    output.name = field.name; output.coordinate_kind = field.kind; output.quantity = field.quantity;
-    output.offset = static_cast<std::uint32_t>(range.offset); output.width = static_cast<std::uint32_t>(range.size);
-    output.frame_id = field.frameId; output.child_frame_id = field.childFrameId; output.resource = field.resource;
-    message.fields.push_back(std::move(output));
-  }
-  return message;
 }
 template<class Values>
 inline bool copy(const Values& source, rpp::List<double>& output)

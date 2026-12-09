@@ -2,7 +2,7 @@
 
 #include <rpp_localization/estimation/prepared_queue.hpp>
 #include <rpp_ros_interfaces/msg/estimator_estimate.hpp>
-#include <rpp_ros_interfaces/msg/numeric_interface.hpp>
+#include <rpp_ros_interfaces/msg/numeric_port.hpp>
 #include <rpp_ros_interfaces/msg/numeric_sample.hpp>
 #include <rpp_ros_interfaces/srv/set_pose.hpp>
 #include <rpp_interfaces/field_layout.hpp>
@@ -36,6 +36,8 @@ class NavigationInterface
 public:
   explicit NavigationInterface(EstimatorScriptNode& node);
   void accept_layout();
+  std::optional<rpp_ros_interfaces::msg::NumericPort> control_state_port() const;
+  bool contributes_to_control_state(const std::vector<std::size_t> & indices) const;
   void reset();  // Management thread, with the worker paused.
   void publish(const rpp_ros_interfaces::msg::EstimatorEstimate& estimate);
 
@@ -78,7 +80,6 @@ private:
   std::size_t control_state_dimensions_{2};
   rpp_ros_interfaces::msg::NumericSample control_state_;
   std::optional<rpp_interfaces::FieldLayout> control_state_layout_;
-  rclcpp::Publisher<rpp_ros_interfaces::msg::NumericInterface>::SharedPtr control_layout_publisher_;
   rclcpp::Publisher<rpp_ros_interfaces::msg::NumericSample>::SharedPtr control_state_publisher_;
   std::shared_ptr<rpp_ros2::TransformContext> transform_context_;
   nav_msgs::msg::Odometry odometry_;

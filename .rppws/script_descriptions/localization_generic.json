@@ -4,7 +4,7 @@
   "ScriptPath": "include/rpp_localization/estimation/localization_script.hpp",
   "Language": "cpp",
   "Spec": {
-    "estimator": "rpp_interfaces::Estimator",
+    "estimator": "List[rpp_interfaces::Estimator]",
     "signal_source": "List[rpp_interfaces::SignalSource]"
   },
   "Configurations": {
@@ -15,6 +15,22 @@
           {
             "Id": "33333333-3333-4333-8333-333333333333",
             "PluginName": "rpp_localization::Ekf"
+          }
+        ],
+        "signal_source": []
+      }
+    },
+    "combined": {
+      "Description": "Combine estimates for the base and secondary resources",
+      "Components": {
+        "estimator": [
+          {
+            "Id": "33333333-3333-4333-8333-333333333333",
+            "PluginName": "rpp_localization::Ekf"
+          },
+          {
+            "Id": "907438cb-7724-4689-a231-90ff9c6f4321",
+            "PluginName": "rpp_localization::Ukf"
           }
         ],
         "signal_source": []

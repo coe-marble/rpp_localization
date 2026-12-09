@@ -2,9 +2,15 @@
 
 #include "rpp_localization/estimation/rpp_support.hpp"
 
+#include <rpp_cpp/context.hpp>
 #include <rpp_plugin_types/rpp_interfaces/Model.hpp>
 #include <rpp_schema/rpp_interfaces/ModelDesc.hpp>
 #include <capnp_gen/rpp_interfaces/model/constants.capnp.h>
+
+#include <algorithm>
+#include <numeric>
+#include <optional>
+#include <unordered_map>
 
 namespace rpp_localization::estimation::shared
 {
@@ -137,10 +143,276 @@ private:
   rpp_interfaces::Model* backend_{nullptr};
 };
 
+class CompositeModelBinding final : public ProcessModel
+{
+public:
+  CompositeModelBinding(const rpp::ComponentContext & context, std::uint8_t process_features)
+  : context_(context)
+  {
+    std::unordered_map<std::string, std::string> predictions, observations;
+    const rpp::SubcomponentContext * selected = nullptr;
+    try {selected = &context.get_subcomponent_context(slot_);} catch (const rpp::LifecycleError &) {}
+    for (const auto & child : context.enumerate_subcomponent_contexts(slot_)) {
+      if (selected && child.get() != selected) {continue;}
+      const auto & name = child->get_name();
+      if (!child->is_native()) {
+        throw std::invalid_argument("Prepared estimation requires native model '" + name + "'");
+      }
+      const auto plugin = child->get_instance<rpp_interfaces::Model>();
+      auto binding = std::make_unique<ModelBinding>(plugin->getDesc().as_struct(),
+        dynamic_cast<const NativeStateObservation *>(plugin.get()));
+      if ((binding->features & process_features) != process_features) {
+        throw std::invalid_argument("Model '" + name + "' lacks required prediction operations");
+      }
+      const auto declare_source = [&](const std::string & signal,
+          const rpp_interfaces::FieldLayout & fields, auto & sources) {
+          rpp_interfaces::validate_signal_source(signal, name, fields, sources);
+          for (const auto & field : fields.fields()) {sources.emplace(field.name, name);}
+        };
+      declare_source("model prediction", binding->prediction_layout, predictions);
+      declare_source("model observation", binding->observation_layout, observations);
+      state_layout = rpp_interfaces::merge_fields(state_layout, binding->state_layout);
+      input_layout = rpp_interfaces::merge_fields(input_layout, binding->input_layout);
+      observation_layout = rpp_interfaces::merge_fields(observation_layout, binding->observation_layout);
+      stages_.emplace_back(name, child->get_instance_id(), std::move(binding));
+    }
+    if (stages_.empty()) {throw std::invalid_argument("Configure at least one estimator model");}
+    if (state_layout.size() > 1024) {throw std::invalid_argument("Estimator state width exceeds 1024");}
+    space_.emplace(vector_space(state_layout));
+    observation_projection_.resize(observation_layout.size());
+    bool direct_observations = true;
+    for (auto & stage : stages_) {
+      stage.state = rpp_interfaces::field_route(state_layout, stage.binding->state_layout);
+      stage.input = rpp_interfaces::field_route(input_layout, stage.binding->input_layout);
+      stage.prediction = rpp_interfaces::field_route(state_layout, stage.binding->prediction_layout);
+      stage.local_prediction = rpp_interfaces::field_route(
+        stage.binding->state_layout, stage.binding->prediction_layout);
+      stage.observation = rpp_interfaces::field_route(observation_layout, stage.binding->observation_layout);
+      stage.observation_rows.resize(stage.observation.size());
+      std::iota(stage.observation_rows.begin(), stage.observation_rows.end(), std::size_t{0});
+      stage.local_state.resize(stage.state.size());
+      stage.local_input.resize(stage.input.size());
+      stage.next.resize(stage.state.size());
+      stage.observed.resize(stage.observation.size());
+      stage.a.resize(stage.state.size(), stage.state.size());
+      stage.h.resize(stage.observation.size(), stage.state.size());
+      const auto & projection = stage.binding->observation_projection();
+      if (projection.size() != stage.observation.size()) {
+        direct_observations = false;
+        continue;
+      }
+      for (std::size_t row = 0; row < projection.size(); ++row) {
+        observation_projection_[stage.observation[row]] = stage.state.at(projection[row]);
+      }
+    }
+    if (!direct_observations) {observation_projection_.clear();}
+  }
+
+  const VectorSpace & state_space() const override {return *space_;}
+  Eigen::Index input_size() const override {return static_cast<Eigen::Index>(input_layout.size());}
+  const std::vector<Eigen::Index> & observation_projection() const {return observation_projection_;}
+
+  std::vector<rpp_interfaces::FieldLayout> observation_layouts() const
+  {
+    std::vector<rpp_interfaces::FieldLayout> layouts;
+    for (const auto & stage : stages_) {
+      if (stage.binding->observation_layout.size() != 0) {
+        layouts.push_back(stage.binding->observation_layout);
+      }
+    }
+    return layouts;
+  }
+
+  bool supports_observation(const rpp_interfaces::FieldLayout & layout, std::uint8_t features) const
+  {
+    const auto route = rpp_interfaces::field_route(observation_layout, layout);
+    for (const auto & stage : stages_) {
+      if (observes(stage, route) && (stage.binding->features & features) != features) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool predict(VectorIn state, VectorIn input, TimeNs time, TimeNs dt,
+    TimeNs input_dt, VectorOut next) const override
+  {
+    if (stages_.size() == 1) {
+      const auto & stage = stages_.front();
+      return invoke(stage, [&] {return stage.binding->predict(state, input, time, dt, input_dt, next);});
+    }
+    // Every stage reads the same pre-prediction state. Only its output fields are scattered.
+    next = state;
+    for (const auto & stage : stages_) {
+      gather(stage, state, input);
+      if (!invoke(stage, [&] {
+          return stage.binding->predict(stage.local_state, stage.local_input, time, dt,
+                   input_dt, stage.next);
+        })) {return false;}
+      for (std::size_t row = 0; row < stage.prediction.size(); ++row) {
+        next[stage.prediction[row]] = stage.next[stage.local_prediction[row]];
+      }
+    }
+    return true;
+  }
+
+  bool linearize(VectorIn state, VectorIn input, TimeNs time, TimeNs dt,
+    TimeNs input_dt, MatrixOut a) const override
+  {
+    if (stages_.size() == 1) {
+      const auto & stage = stages_.front();
+      return invoke(stage, [&] {return stage.binding->linearize(state, input, time, dt, input_dt, a);});
+    }
+    a.setIdentity();
+    for (const auto & stage : stages_) {
+      gather(stage, state, input);
+      if (!invoke(stage, [&] {
+          return stage.binding->linearize(stage.local_state, stage.local_input, time, dt,
+                   input_dt, stage.a);
+        })) {return false;}
+      for (std::size_t row = 0; row < stage.prediction.size(); ++row) {
+        const auto destination = stage.prediction[row];
+        a.row(destination).setZero();
+        for (std::size_t column = 0; column < stage.state.size(); ++column) {
+          a(destination, stage.state[column]) = stage.a(stage.local_prediction[row], column);
+        }
+      }
+    }
+    return true;
+  }
+
+  bool observe(VectorIn state, VectorIn input, TimeNs time, TimeNs input_dt,
+    const std::vector<std::size_t> & route, VectorOut values) const
+  {
+    if (stages_.size() == 1) {
+      const auto & stage = stages_.front();
+      return invoke(stage, [&] {
+        return stage.binding->observe(state, input, time, input_dt, route, values);
+      });
+    }
+    return bind_observation(state, input, route, [&](const Stage & stage, VectorIn local_state,
+        VectorIn local_input, const auto & rows) {
+        return stage.binding->observe(local_state, local_input, time, input_dt, rows, stage.observed);
+      }, [&](const Stage & stage, std::size_t target, std::size_t row) {
+        values[target] = stage.observed[row];
+      });
+  }
+
+  bool observation_jacobian(VectorIn state, VectorIn input, TimeNs time, TimeNs input_dt,
+    const std::vector<std::size_t> & route, MatrixOut h) const
+  {
+    if (stages_.size() == 1) {
+      const auto & stage = stages_.front();
+      return invoke(stage, [&] {
+        return stage.binding->observation_jacobian(state, input, time, input_dt, route, h);
+      });
+    }
+    h.setZero();
+    return bind_observation(state, input, route, [&](const Stage & stage, VectorIn local_state,
+        VectorIn local_input, const auto & rows) {
+        return stage.binding->observation_jacobian(local_state, local_input, time, input_dt,
+                 rows, stage.h);
+      }, [&](const Stage & stage, std::size_t target, std::size_t row) {
+        for (std::size_t column = 0; column < stage.state.size(); ++column) {
+          h(target, stage.state[column]) = stage.h(row, column);
+        }
+      });
+  }
+
+  rpp_interfaces::FieldLayout state_layout, input_layout, observation_layout;
+  mutable std::uint8_t last_code{codes::CODE_OK};
+
+  template<class Operation>
+  std::uint8_t with_active_models(const Operation & operation)
+  {
+    last_code = codes::CODE_OK;
+    return with_active_models(0, operation);
+  }
+
+private:
+  struct Stage
+  {
+    Stage(std::string name, std::string instance_id, std::unique_ptr<ModelBinding> binding)
+    : name(std::move(name)), instance_id(std::move(instance_id)), binding(std::move(binding))
+    {}
+
+    std::string name, instance_id;
+    std::unique_ptr<ModelBinding> binding;
+    std::vector<std::size_t> state, input, prediction, local_prediction, observation, observation_rows;
+    mutable Vector local_state, local_input, next, observed;
+    mutable Matrix a, h;
+  };
+
+  static void gather(const Stage & stage, VectorIn state, VectorIn input)
+  {
+    for (std::size_t index = 0; index < stage.state.size(); ++index) {
+      stage.local_state[index] = state[stage.state[index]];
+    }
+    for (std::size_t index = 0; index < stage.input.size(); ++index) {
+      stage.local_input[index] = input[stage.input[index]];
+    }
+  }
+
+  static bool observes(const Stage & stage, const std::vector<std::size_t> & route)
+  {
+    return std::any_of(route.begin(), route.end(), [&](const auto row) {
+             return std::find(stage.observation.begin(), stage.observation.end(), row) !=
+                    stage.observation.end();
+    });
+  }
+
+  template<class Operation>
+  std::uint8_t with_active_models(std::size_t index, const Operation & operation)
+  {
+    if (index == stages_.size()) {return operation();}
+    auto & stage = stages_[index];
+    const auto call = context_.with_active_component<rpp_interfaces::Model>(
+      slot_, stage.name, [&](auto & plugin) {
+        const ModelBinding::Call guard(*stage.binding, plugin);
+        return with_active_models(index + 1, operation);
+      }, stage.instance_id);
+    return call.second.value_or(codes::CODE_NOT_READY);
+  }
+
+  template<class Callback>
+  bool invoke(const Stage & stage, const Callback & callback) const
+  {
+    const bool success = callback();
+    if (stage.binding->last_code != codes::CODE_OK) {last_code = stage.binding->last_code;}
+    return success;
+  }
+
+  template<class Evaluate, class Scatter>
+  bool bind_observation(VectorIn state, VectorIn input, const std::vector<std::size_t> & route,
+    const Evaluate & evaluate, const Scatter & scatter) const
+  {
+    for (const auto & stage : stages_) {
+      if (!observes(stage, route)) {continue;}
+      gather(stage, state, input);
+      if (!invoke(stage, [&] {
+          return evaluate(stage, stage.local_state, stage.local_input, stage.observation_rows);
+        })) {return false;}
+      for (std::size_t target = 0; target < route.size(); ++target) {
+        const auto row = std::find(stage.observation.begin(), stage.observation.end(), route[target]);
+        if (row != stage.observation.end()) {
+          scatter(stage, target, static_cast<std::size_t>(row - stage.observation.begin()));
+        }
+      }
+    }
+    return true;
+  }
+
+  const rpp::ComponentContext & context_;
+  const std::string slot_{"model"};
+  std::vector<Stage> stages_;
+  std::optional<VectorSpace> space_;
+  std::vector<Eigen::Index> observation_projection_;
+};
+
 class ObservationBindingModel final : public ObservationModel
 {
 public:
-  ObservationBindingModel(const ModelBinding& model, rpp_interfaces::FieldLayout layout)
+  ObservationBindingModel(const CompositeModelBinding& model, rpp_interfaces::FieldLayout layout)
   : layout(std::move(layout)), model_(model), space_(vector_space(this->layout)),
     route_(rpp_interfaces::field_route(model.observation_layout, this->layout)),
     covariance(this->layout.size(), this->layout.size()),
@@ -167,7 +439,7 @@ public:
 
   rpp_interfaces::FieldLayout layout;
 private:
-  const ModelBinding& model_;
+  const CompositeModelBinding& model_;
   VectorSpace space_;
   std::vector<std::size_t> route_;
   std::vector<Eigen::Index> projection_;

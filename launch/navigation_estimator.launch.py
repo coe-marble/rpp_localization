@@ -14,12 +14,17 @@ def generate_launch_description():
         DeclareLaunchArgument("params_file", default_value=defaults),
         DeclareLaunchArgument("configuration", default_value="ekf"),
         DeclareLaunchArgument("rpp_workspace", default_value=""),
+        DeclareLaunchArgument(
+            "namespace", default_value="",
+            description="ROS namespace for the node and shared rpp_layout topic.",
+        ),
         DeclareLaunchArgument("two_d_mode", default_value="false"),
         DeclareLaunchArgument("use_control", default_value="false"),
         Node(
             package="rpp_localization",
             executable="estimator_script_node",
             name="estimator_script",
+            namespace=LaunchConfiguration("namespace"),
             output="screen",
             parameters=[LaunchConfiguration("params_file"), {
                 "configuration": LaunchConfiguration("configuration"),

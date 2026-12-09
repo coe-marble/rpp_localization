@@ -1,6 +1,7 @@
 #pragma once
 
 #include <rpp_localization/estimation/shared_estimator.hpp>
+#include <rpp_localization/estimation/localization_script.hpp>
 #include <functional>
 
 namespace rpp_localization::estimation
@@ -12,16 +13,21 @@ class ReplayDriver
 {
 public:
   void prepare(rpp::ConcurrentScriptRuntime& runtime, rpp::RppDataManager& data,
-    bool enabled, std::size_t queue_capacity, const std::string& linked_plugin_hint = {})
+    bool enabled, std::size_t queue_capacity, const std::string& linked_plugin_hint = {},
+    const std::optional<std::string>& estimator_name = {})
   {
     *this = ReplayDriver{};
-    const auto& child = runtime.get_context().get_subcomponent_context("estimator");
+    const auto& context = runtime.get_context();
+    const auto& child = context.get_subcomponent_context(
+      "estimator", GenericLocalizationScript::estimator_name(context, estimator_name));
     auto instance = child.get_instance<rpp_interfaces::Estimator>();
     if (auto* shared = dynamic_cast<SharedEstimatorBase<false>*>(instance.get())) {
-      bind(*shared, std::move(instance), runtime, data, enabled, queue_capacity, linked_plugin_hint); return;
+      bind(*shared, std::move(instance), child, runtime, data, enabled, queue_capacity,
+        linked_plugin_hint); return;
     }
     if (auto* shared = dynamic_cast<SharedEstimatorBase<true>*>(instance.get())) {
-      bind(*shared, std::move(instance), runtime, data, enabled, queue_capacity, linked_plugin_hint); return;
+      bind(*shared, std::move(instance), child, runtime, data, enabled, queue_capacity,
+        linked_plugin_hint); return;
     }
     if (enabled) {
       throw std::invalid_argument(
@@ -40,11 +46,11 @@ public:
 private:
   template<bool Profiled>
   void bind(SharedEstimatorBase<Profiled>& estimator, std::shared_ptr<rpp_interfaces::Estimator> instance,
-    rpp::ConcurrentScriptRuntime& runtime, rpp::RppDataManager& data, bool enabled, std::size_t capacity,
+    const rpp::SubcomponentContext& child, rpp::ConcurrentScriptRuntime& runtime,
+    rpp::RppDataManager& data, bool enabled, std::size_t capacity,
     const std::string& linked_plugin_hint)
   {
     if (enabled && estimator.replay_enabled()) {
-      const auto& child = runtime.get_context().get_subcomponent_context("estimator");
       rpp::ComponentRequest request;
       for (const auto& status : runtime.get_subcomponent_statuses("estimator")) {
         if (status.instance_id != child.get_instance_id()) {continue;}
@@ -52,8 +58,8 @@ private:
         if (const auto* component = std::get_if<rpp::ComponentRecord>(&record)) {
           request = {component->folder, component->plugin_name};
         } else {
-          if (linked_plugin_hint.empty()) {throw std::invalid_argument("A linked estimator needs its plugin identity to construct replay");}
-          request = {status.component, linked_plugin_hint};
+          request = {status.component, linked_plugin_hint.empty() ?
+            child.get_plugin_name() : linked_plugin_hint};
         }
         break;
       }
@@ -73,5 +79,73 @@ private:
   std::function<void()> cancel_;
   std::function<AsyncReplay::Phase()> phase_;
   std::function<std::optional<ExecutionMetrics>()> metrics_;
+};
+
+// Each estimator owns and replays its own covariance block.
+class ScriptReplay
+{
+public:
+  void prepare(rpp::ConcurrentScriptRuntime & runtime, rpp::RppDataManager & data, bool enabled,
+    std::size_t queue_capacity, const std::vector<std::string> & estimators)
+  {
+    drivers_.clear();
+    drivers_.reserve(estimators.size());
+    for (const auto & name : estimators) {
+      drivers_.emplace_back().prepare(runtime, data, enabled, queue_capacity, {}, name);
+    }
+  }
+
+  bool adopt() const
+  {
+    bool adopted = false;
+    for (const auto & driver : drivers_) {adopted = driver.adopt() || adopted;}
+    return adopted;
+  }
+
+  bool service(std::size_t limit) const
+  {
+    bool success = true;
+    for (const auto & driver : drivers_) {
+      if (driver.phase() == AsyncReplay::Phase::Running || driver.phase() == AsyncReplay::Phase::Ready) {
+        success = driver.service(limit) && success;
+      }
+    }
+    return success;
+  }
+
+  void cancel() const
+  {
+    for (const auto & driver : drivers_) {driver.cancel();}
+  }
+
+  AsyncReplay::Phase phase() const
+  {
+    auto phase = AsyncReplay::Phase::Idle;
+    for (const auto & driver : drivers_) {
+      const auto current = driver.phase();
+      if (current == AsyncReplay::Phase::Cancelled) {return current;}
+      if (current == AsyncReplay::Phase::Ready ||
+        (current == AsyncReplay::Phase::Running && phase == AsyncReplay::Phase::Idle))
+      {
+        phase = current;
+      }
+    }
+    return phase;
+  }
+
+  std::optional<ExecutionMetrics> metrics() const
+  {
+    std::optional<ExecutionMetrics> result;
+    for (const auto & driver : drivers_) {
+      if (const auto metrics = driver.metrics()) {
+        if (result) {result->merge(*metrics);}
+        else {result = metrics;}
+      }
+    }
+    return result;
+  }
+
+private:
+  std::vector<ReplayDriver> drivers_;
 };
 }  // namespace rpp_localization::estimation

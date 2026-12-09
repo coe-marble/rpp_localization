@@ -4,7 +4,7 @@
   "ScriptPath": "include/rpp_localization/estimation/localization_script.hpp",
   "Language": "cpp",
   "Spec": {
-    "estimator": "rpp_interfaces::Estimator",
+    "estimator": "List[rpp_interfaces::Estimator]",
     "signal_source": "List[rpp_interfaces::SignalSource]"
   },
   "Configurations": {

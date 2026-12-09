@@ -1,4 +1,4 @@
-estimator_script:
+/**/estimator_script:
   ros__parameters:
     script_library: rpp_localization
     script_name: navigation_estimation

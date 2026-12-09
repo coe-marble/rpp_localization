@@ -1,6 +1,7 @@
 #include <rpp_localization/ros/navigation_interface.hpp>
 #include <rpp_localization/ros/estimator_script_node.hpp>
 #include <rpp_ros2/measurement_helpers.hpp>
+#include <rpp_ros2/script_layout.hpp>
 
 #include <tf2/LinearMath/Matrix3x3.hpp>
 #include <tf2/LinearMath/Quaternion.hpp>
@@ -55,7 +56,6 @@ NavigationInterface::NavigationInterface(EstimatorScriptNode& node) : node_(node
   if (dimensions != 2 && dimensions != 3) {throw std::invalid_argument("navigation.control_state_dimensions must be 2 or 3");}
   control_state_dimensions_ = static_cast<std::size_t>(dimensions);
   if (publish_control_state_) {
-    control_layout_publisher_ = node_.create_publisher<rpp_ros_interfaces::msg::NumericInterface>("~/navigation/layout", rclcpp::QoS(1).transient_local());
     control_state_publisher_ = node_.create_publisher<rpp_ros_interfaces::msg::NumericSample>("~/navigation/state", rclcpp::QoS(10));
   }
   const auto timeout = h::parameter(node_, "navigation.control_timeout_sec", 0.2);
@@ -200,11 +200,43 @@ void NavigationInterface::accept_layout()
       throw std::invalid_argument("Cannot redefine the published navigation control interface");
     }
     control_state_layout_ = layout;
-    rpp_ros_interfaces::msg::NumericInterface description; description.name = resource_; description.layout = h::describe(layout);
     control_state_.interface_name = resource_; control_state_.values.resize(layout.size());
-    control_layout_publisher_->publish(description);
   }
   reset();
+}
+
+std::optional<rpp_ros_interfaces::msg::NumericPort>
+NavigationInterface::control_state_port() const
+{
+  if (!control_state_layout_) {return std::nullopt;}
+  rpp_ros_interfaces::msg::NumericPort interface;
+  interface.id = "/navigation/state/" + resource_;
+  interface.name = resource_;
+  interface.direction = rpp_ros_interfaces::msg::NumericPort::DIRECTION_OUTPUT;
+  interface.role = "state";
+  interface.layout = rpp_ros2::describe_numeric_layout<decltype(interface.layout)>(
+    *control_state_layout_);
+  interface.topic = control_state_publisher_->get_topic_name();
+  interface.topic_type = "rpp_ros_interfaces/msg/NumericSample";
+  return interface;
+}
+
+bool NavigationInterface::contributes_to_control_state(
+  const std::vector<std::size_t> & indices) const
+{
+  const auto contains = [&](std::size_t index) {
+    return std::find(indices.begin(), indices.end(), index) != indices.end();
+  };
+  if (state_.quaternion) {
+    for (std::size_t i = 0; i < 4; ++i) {
+      if (contains(*state_.quaternion + i)) {return true;}
+    }
+  }
+  for (std::size_t i = 0; i < 12; ++i) {
+    if (control_state_dimensions_ == 2 && (i == 2 || i == 8 || i == 9 || i == 10)) {continue;}
+    if (contains(state_.values[i])) {return true;}
+  }
+  return false;
 }
 
 void NavigationInterface::reset()

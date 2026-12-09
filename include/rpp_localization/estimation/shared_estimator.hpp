@@ -24,10 +24,10 @@ namespace rpp_localization::estimation
 // this common base. The metrics policy is fixed when the plugin is compiled.
 // Bump this native ABI tag when estimator or replay storage changes. Node-side
 // casts must reject plugins built against an incompatible memory layout.
-template<bool CollectMetrics, std::uint32_t NativeAbiVersion = 2>
+template<bool CollectMetrics, std::uint32_t NativeAbiVersion = 3>
 class SharedEstimatorBase : public rpp_interfaces::Estimator
 {
-  using Binding = rpp_localization::estimation::shared::ModelBinding;
+  using Binding = rpp_localization::estimation::shared::CompositeModelBinding;
   using Observation = rpp_localization::estimation::shared::ObservationBindingModel;
   using Pool = rpp_localization::estimation::shared::OutputPool;
   using Vector = rpp_localization::estimation::Vector;
@@ -45,41 +45,30 @@ public:
     if (active_) {return rpp::CallbackResult::failure("Deactivate the estimator before configuring");}
     clear_prepared();
     context_ = &context;
-    if (!context.is_native_subcomponent("model")) {
-      return rpp::CallbackResult::failure("Prepared estimation requires a native model; place RPC at ingress/egress");
-    }
-    const auto& child = context.get_subcomponent_context("model");
-    instance_id_ = child.get_instance_id();
-    auto model = child.get_instance<rpp_interfaces::Model>();
-    auto description = model->getDesc().as_struct();
-    binding_ = std::make_unique<Binding>(description,
-      dynamic_cast<const rpp_localization::estimation::NativeStateObservation*>(model.get()));
-    const auto process_features = required_process_features();
-    if ((binding_->features & process_features) != process_features) {
-      return rpp::CallbackResult::failure("Model is missing process operations required by this filter");
-    }
+    binding_ = std::make_unique<Binding>(context, required_process_features());
 
     auto requested = context.get_parameter<std::vector<FieldsDesc>>("measurements");
-    if (requested.empty() && binding_->observation_layout.size() != 0) {
-      FieldsDesc full;
-      full.fields = binding_->observation_layout.fields();
-      requested.push_back(std::move(full));
+    if (requested.empty()) {
+      for (const auto & layout : binding_->observation_layouts()) {
+        FieldsDesc full;
+        full.fields = layout.fields();
+        requested.push_back(std::move(full));
+      }
     }
     const auto thresholds = context.get_parameter<std::vector<double>>("mahalanobis_thresholds");
     if (!thresholds.empty() && thresholds.size() != requested.size()) {
       return rpp::CallbackResult::failure("Provide one gating threshold per measurement layout");
     }
     const auto observation_features = required_observation_features();
-    if (!requested.empty() && (binding_->features & observation_features) != observation_features)
-    {
-      return rpp::CallbackResult::failure("Model does not provide the required observation operations");
-    }
     std::vector<rpp_localization::estimation::ObservationBinding> native_bindings;
     observations_.reserve(requested.size());
     native_bindings.reserve(requested.size());
     for (std::size_t index = 0; index < requested.size(); ++index) {
-      observations_.push_back(std::make_unique<Observation>(*binding_,
-        rpp_interfaces::FieldLayout(requested[index].fields)));
+      rpp_interfaces::FieldLayout layout(requested[index].fields);
+      if (!binding_->supports_observation(layout, observation_features)) {
+        return rpp::CallbackResult::failure("Model does not provide the required observation operations");
+      }
+      observations_.push_back(std::make_unique<Observation>(*binding_, std::move(layout)));
       native_bindings.push_back({observations_.back().get(), thresholds.empty() ?
         std::numeric_limits<double>::infinity() : thresholds[index]});
     }
@@ -173,17 +162,14 @@ public:
     if (dt != time - core_->time() || !binding_->input_layout.valid_row(input) ||
       !s::read(input, input_work_) || !s::read_matrix(process_covariance, covariance_work_) ||
       !covariance_validator_->valid(covariance_work_)) {return c::CODE_INVALID_INPUT;}
-    const auto result = context_->with_active_component<rpp_interfaces::Model>(model_slot_, selected_name_,
-      [&](auto& model) {
-        Binding::Call call(*binding_, model);
-        const auto status = replay_ ? replay_->predict(input_work_, covariance_work_, time, dt, input_dt) :
-          core_->predict(input_work_, covariance_work_, time, dt, input_dt);
-        if (status == rpp_localization::estimation::Status::ok) {
-          input_cache_ = input_work_; input_dt_ = input_dt; input_cached_ = true;
-        }
-        return s::status_code(status, binding_->last_code);
-      }, instance_id_);
-    return result.second.value_or(c::CODE_NOT_READY);
+    return binding_->with_active_models([&] {
+      const auto status = replay_ ? replay_->predict(input_work_, covariance_work_, time, dt, input_dt) :
+        core_->predict(input_work_, covariance_work_, time, dt, input_dt);
+      if (status == rpp_localization::estimation::Status::ok) {
+        input_cache_ = input_work_; input_dt_ = input_dt; input_cached_ = true;
+      }
+      return s::status_code(status, binding_->last_code);
+    });
   }
 
   std::uint8_t correct(std::uint32_t index, rpp::ListConst<double> measurement,
@@ -225,15 +211,12 @@ public:
       !s::read_matrix(covariance, observation.covariance) ||
       !observation.validator->valid(observation.covariance)) {return c::CODE_INVALID_INPUT;}
     if (validate_only) {return c::CODE_OK;}
-    const auto result = context_->with_active_component<rpp_interfaces::Model>(model_slot_, selected_name_,
-      [&](auto& model) {
-        Binding::Call call(*binding_, model);
-        const auto status = replay_ ? replay_->correct(index, observation.measurement,
-          observation.covariance, input_cache_, time, input_dt_) : core_->correct(index,
-          observation.measurement, observation.covariance, input_cache_, time, input_dt_);
-        return s::status_code(status, binding_->last_code);
-      }, instance_id_);
-    return result.second.value_or(c::CODE_NOT_READY);
+    return binding_->with_active_models([&] {
+      const auto status = replay_ ? replay_->correct(index, observation.measurement,
+        observation.covariance, input_cache_, time, input_dt_) : core_->correct(index,
+        observation.measurement, observation.covariance, input_cache_, time, input_dt_);
+      return s::status_code(status, binding_->last_code);
+    });
   }
 
   Estimate estimate() override
@@ -421,16 +404,13 @@ public:
         }
         return Status::ok;
       };
-      const auto result = idle.context_->template with_active_component<rpp_interfaces::Model>(
-        idle.model_slot_, idle.selected_name_, [&](auto& model) {
-          Binding::Call call(*idle.binding_, model);
-          const auto status = idle.replay_->replay_batch(batch.size(), describe, load);
-          if (status == Status::ok) {
-            idle.input_cache_ = idle.replay_->latest_input(); idle.input_dt_ = idle.replay_->latest_input_dt();
-          }
-          return s::status_code(status, idle.binding_->last_code);
-        }, idle.instance_id_);
-      const auto code = result.second.value_or(c::CODE_NOT_READY);
+      const auto code = idle.binding_->with_active_models([&] {
+        const auto status = idle.replay_->replay_batch(batch.size(), describe, load);
+        if (status == Status::ok) {
+          idle.input_cache_ = idle.replay_->latest_input(); idle.input_dt_ = idle.replay_->latest_input_dt();
+        }
+        return s::status_code(status, idle.binding_->last_code);
+      });
       return accepted_code(code) || code == c::CODE_REJECTED;
     });
   }
@@ -493,9 +473,7 @@ private:
     replay_jobs_started_ = replay_role_switches_ = replay_jobs_cancelled_ = 0;
   }
 
-  const std::string model_slot_{"model"}, selected_name_;
   const rpp::ComponentContext* context_{nullptr};
-  std::string instance_id_;
   std::unique_ptr<Binding> binding_;
   std::vector<std::unique_ptr<Observation>> observations_;
   std::unique_ptr<Core> core_;
