@@ -62,18 +62,26 @@ NavigationInterface::NavigationInterface(EstimatorScriptNode& node) : node_(node
   if (!std::isfinite(timeout) || timeout < 0 || timeout > 1e9) {throw std::invalid_argument("Invalid navigation.control_timeout_sec");}
   control_timeout_ = static_cast<std::uint64_t>(timeout * 1e9);
   const auto enabled = h::parameter(node_, "navigation.control_config", std::vector<bool>(6, false));
-  if (enabled.size() != 6) {throw std::invalid_argument("navigation.control_config must contain six flags");}
-  for (std::size_t index = 0; index < 6; ++index) {control_axes_[index] = enabled[index];}
-  const auto load = [&](const std::string& name, std::array<double, 6>& output) {
-    const auto values = h::parameter(node_, "navigation." + name, std::vector<double>(6, 1.0));
-    if (values.size() != 6) {throw std::invalid_argument(name + " must contain six values");}
-    for (std::size_t index = 0; index < 6; ++index) {
-      if (!std::isfinite(values[index]) || values[index] < 0) {throw std::invalid_argument(name + " must be finite and nonnegative");}
-      output[index] = values[index];
-    }
-  };
-  load("acceleration_limits", acceleration_limits_); load("acceleration_gains", acceleration_gains_);
-  load("deceleration_limits", deceleration_limits_); load("deceleration_gains", deceleration_gains_);
+  if (enabled.size() != 6) {
+    throw std::invalid_argument("navigation.control_config must contain six flags");
+  }
+  for (std::size_t index = 0; index < 6; ++index) {
+    control_axes_[index] = enabled[index];
+  }
+  const auto load = [&](const std::string & name, std::array<double, 6> & output) {
+      const auto values = h::parameter(node_, "navigation." + name, std::vector<double>(6, 1.0));
+      if (values.size() != 6) {throw std::invalid_argument(name + " must contain six values");}
+      for (std::size_t index = 0; index < 6; ++index) {
+        if (!std::isfinite(values[index]) || values[index] < 0) {
+          throw std::invalid_argument(name + " must be finite and nonnegative");
+        }
+        output[index] = values[index];
+      }
+    };
+  load("acceleration_limits", acceleration_limits_);
+  load("acceleration_gains", acceleration_gains_);
+  load("deceleration_limits", deceleration_limits_);
+  load("deceleration_gains", deceleration_gains_);
   controls_.prepare(16, [] {return Control{};});
   accept_layout();
   transform_context_ = rpp_ros2::acquire_transform_context(node_.adapter_runtime_);

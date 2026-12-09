@@ -46,7 +46,7 @@ option(
   OFF)
 option(
   RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS
-  "Compile opt-in benchmark timing and enable instrumented numerical variants"
+  "Build the optional Linux worker allocation tracker for the bag benchmark"
   OFF)
 
 add_library(rpp_localization_numerics INTERFACE)
@@ -65,9 +65,6 @@ add_library(${core_library_name} SHARED
   src/ros/navigation_interface.cpp
   src/ros/measurement_ingress.cpp
 )
-target_compile_definitions(${core_library_name} PUBLIC
-  RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS=$<BOOL:${RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS}>)
-
 target_include_directories(${core_library_name}
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -114,8 +111,6 @@ if(BUILD_TESTING)
     test/robot_localization_parity/test_parity_metrics.py)
 
   ament_add_gtest(test_estimation test/test_estimation.cpp)
-  target_compile_definitions(test_estimation PRIVATE
-    RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS=$<BOOL:${RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS}>)
   target_link_libraries(test_estimation rpp_localization::numerics Threads::Threads)
 
   ament_add_gtest(test_numerics_linkage

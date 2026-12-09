@@ -11,8 +11,3 @@
     replay_execution: ros
     replay_queue_capacity: 4096
     replay_events_per_tick: 64
-    predict_to_current_time: true
-    initialize_from_measurement: true
-    input_timeout_sec: 0.5
-    # Empty state/covariance parameters derive their widths from the estimator.
-    # Supply a diagonal or full row-major density in state tangent coordinates.

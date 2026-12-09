@@ -18,18 +18,6 @@
       "Path": "plugins/filters/ukf_estimator.hpp",
       "Name": "Ukf",
       "PluginType": "rpp_interfaces::Estimator"
-    },
-    {
-      "Type": "file",
-      "Path": "plugins/filters/profiled_ekf.hpp",
-      "Name": "ProfiledEkf",
-      "PluginType": "rpp_interfaces::Estimator"
-    },
-    {
-      "Type": "file",
-      "Path": "plugins/filters/profiled_ukf.hpp",
-      "Name": "ProfiledUkf",
-      "PluginType": "rpp_interfaces::Estimator"
     }
   ],
   "PluginTypes": []

@@ -355,8 +355,7 @@ TEST(Estimation, StateProjectionMatchesGeneralUpdatesWithCorrelationsAndAngles)
   }
 }
 
-template<bool CollectMetrics>
-void check_late_corrections_update_the_current_posterior()
+void check_late_corrections_update_the_current_posterior(bool collect_metrics)
 {
   for (const int variant : {0, 1, 2}) {
     SCOPED_TRACE(variant);
@@ -364,13 +363,14 @@ void check_late_corrections_update_the_current_posterior()
     e::StateSubsetObservation observation(model.state_space(), {0});
     const std::vector<e::ObservationBinding> bindings{{&observation, 3.0}};
     e::ExecutionMetrics counts, reference_counts;
-    const auto make_filter = [&](e::ExecutionMetrics& metrics) -> std::unique_ptr<e::GaussianFilter> {
-      if (variant == 0) {return std::make_unique<e::EkfImplementation<CollectMetrics>>(model, bindings, &metrics);}
-      e::UkfOptions options;
-      options.alpha = 1.0;
-      options.correction = variant == 1 ? e::UkfCorrection::legacy : e::UkfCorrection::innovation;
-      return std::make_unique<e::UkfImplementation<CollectMetrics>>(model, bindings, options, &metrics);
-    };
+    const auto make_filter = [&](e::ExecutionMetrics & metrics) -> std::unique_ptr<e::GaussianFilter> {
+        auto * sink = collect_metrics ? &metrics : nullptr;
+        if (variant == 0) {return std::make_unique<e::Ekf>(model, bindings, sink);}
+        e::UkfOptions options;
+        options.alpha = 1.0;
+        options.correction = variant == 1 ? e::UkfCorrection::legacy : e::UkfCorrection::innovation;
+        return std::make_unique<e::Ukf>(model, bindings, options, sink);
+      };
     auto filter = make_filter(counts);
     auto reference = make_filter(reference_counts);
     const e::Vector initial = e::Vector::Zero(2), empty;
@@ -419,23 +419,29 @@ void check_late_corrections_update_the_current_posterior()
     EXPECT_EQ(filter->time(), 30u);
     EXPECT_TRUE(filter->state().isApprox(reference->state(), 1e-12));
     EXPECT_TRUE(filter->covariance().isApprox(reference->covariance(), 1e-12));
-    if constexpr (CollectMetrics) {
+    if (collect_metrics) {
       EXPECT_EQ(counts.late_measurements, 3u);  // Two fused, one gated; malformed input is excluded.
       EXPECT_EQ(counts.core_corrections, 6u);
       EXPECT_EQ(counts.projected_corrections, 4u);
       EXPECT_EQ(counts.core_predictions, 3u);
       EXPECT_EQ(counts.replay_attempts, 0u);
       EXPECT_EQ(reference_counts.late_measurements, 0u);
+    } else {
+      EXPECT_EQ(counts.core_corrections, 0u);
+      EXPECT_EQ(counts.core_predictions, 0u);
     }
   }
 }
 
 TEST(Estimation, LateCorrectionsUseTheCurrentPosteriorWithoutAllocatingOrRewindingTime)
-{check_late_corrections_update_the_current_posterior<false>();}
+{
+ check_late_corrections_update_the_current_posterior(false);
+}
 
-#if defined(RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS) && RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS
 TEST(EstimationBenchmark, CountsLateCorrectionsWithoutReplayOrDoubleCountingOnTimeUpdates)
-{check_late_corrections_update_the_current_posterior<true>();}
+{
+ check_late_corrections_update_the_current_posterior(true);
+}
 
 TEST(EstimationBenchmark, InternalCountersIncludeFailedAndSuccessfulReplayWithoutAllocating)
 {
@@ -443,11 +449,11 @@ TEST(EstimationBenchmark, InternalCountersIncludeFailedAndSuccessfulReplayWithou
   e::StateSubsetObservation observation(model.state_space(), {0});
   const std::vector<e::ObservationBinding> bindings{{&observation, std::numeric_limits<double>::infinity()}};
   e::ExecutionMetrics counts;
-  e::ProfiledEkf filter(model, bindings, &counts);
+  e::Ekf filter(model, bindings, &counts);
   const e::Vector empty, z = e::Vector::Constant(1, 0.1);
   const e::Matrix q = 0.1 * e::Matrix::Identity(2, 2), r = e::Matrix::Constant(1, 1, 0.2);
   ASSERT_EQ(filter.initialize(e::Vector::Zero(2), e::Matrix::Identity(2, 2), 0), e::Status::ok);
-  e::ProfiledReplay replay(filter, bindings, 0, 8, e::ReplayNoise::constant_rate, &counts);
+  e::Replay replay(filter, bindings, 0, 8, e::ReplayNoise::constant_rate, &counts);
   replay.reset();
   ASSERT_EQ(replay.predict(empty, q, 20, 20, 0), e::Status::ok);
   model.fail_prediction = true;
@@ -478,7 +484,6 @@ TEST(EstimationBenchmark, InternalCountersIncludeFailedAndSuccessfulReplayWithou
   EXPECT_EQ(counts.rollback_span_ns_total, 60u); EXPECT_EQ(counts.rollback_span_ns_max, 20u);
   EXPECT_EQ(filter.time(), 20u);
 }
-#endif
 
 class SquareObservation final : public e::ObservationModel
 {

@@ -11,27 +11,12 @@
     replay_execution: ros
     replay_queue_capacity: 4096
     replay_events_per_tick: 64
-    predict_to_current_time: true
-    initialize_from_measurement: true
-    process_noise_density:
-      [0.05, 0.05, 0.06, 0.03, 0.03, 0.06,
-       0.025, 0.025, 0.04, 0.01, 0.01, 0.02, 0.01, 0.01, 0.015]
-    navigation.resource: base
-    navigation.two_d_mode: false
     navigation.publish_tf: false
     navigation.publish_acceleration: false
     navigation.publish_control_state: true
     navigation.control_state_dimensions: 2
     navigation.permit_corrected_publication: false
-    measurement_sources.resource: base
-    measurement_sources.world_frame: map
-    measurement_sources.body_frame: base_link
-    measurement_sources.two_d_mode: false
     measurement_sources.odometry.topic: odometry/input
     measurement_sources.pose.topic: pose/input
     measurement_sources.twist.topic: twist/input
     measurement_sources.imu.topic: imu/data
-    measurement_sources.imu.imu_world_frame: map
-    measurement_sources.imu.remove_gravity: false
-    navigation.use_control: false
-    navigation.dynamic_process_noise: false

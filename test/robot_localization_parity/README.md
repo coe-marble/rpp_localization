@@ -56,8 +56,14 @@ their results.
 Replay-on sets robot_localization smoothing/history to true/one second and the
 RPP estimator history capacity to 512 records. Replay-off sets smoothing/history
 to false/zero and RPP history capacity to zero, which also disables its spare
-estimator. Overrides apply to a temporary workspace copy, including profiled
-plugins. Source and installed configurations are not edited.
+estimator. The temporary workspace uses the regular EKF and UKF registrations
+and enables metrics with the ROS parameter `benchmark.enabled`.
+The allocator tracker shared library is optional build instrumentation for the
+bag benchmark.
+
+The temporary RPP workspace holds filter mathematics, initialization, sensor
+axes and frames, and decoder options. The bag launcher passes ROS topics,
+queues, clock settings, execution scheduling, and benchmark enablement to the node.
 
 ## Playback and recording
 

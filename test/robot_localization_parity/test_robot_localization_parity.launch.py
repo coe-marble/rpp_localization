@@ -77,7 +77,8 @@ def _worker_metrics_environment() -> dict[str, str]:
     if not library.is_file():
         raise RuntimeError(
             f"Worker allocation tracker missing: {library}. "
-            "Build/install rpp_localization with RPP_LOCALIZATION_ENABLE_BAG_BENCHMARKS=ON on GNU/Linux.")
+            "Build/install rpp_localization with RPP_LOCALIZATION_ENABLE_BAG_BENCHMARKS=ON "
+            "and RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS=ON on GNU/Linux.")
     return {"LD_PRELOAD": str(library)}
 
 
@@ -100,7 +101,7 @@ def generate_test_description(bag, filter_type):
     temporary = Path(tempfile.mkdtemp(prefix="rpp_bag_benchmark_"))
     workspace = bag_parameters.workspace(
         Path(get_package_share_directory("rpp_localization")), temporary / "workspace", upstream,
-        replay=_REPLAY_ENABLED, profile=_PROFILE)
+        replay=_REPLAY_ENABLED)
     localization_parameters = bag_parameters.localization_parameters(upstream, workspace, filter_type)
     localization_parameters["replay_execution"] = _REPLAY_EXECUTION
     localization_parameters["benchmark.enabled"] = _PROFILE

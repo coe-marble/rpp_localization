@@ -3,6 +3,7 @@
 #include <rpp_plugin_types/rpp_interfaces/Model.hpp>
 #include <rpp_ros2/script_graph.hpp>
 #include <rpp_ros2/ros_source_endpoint.hpp>
+#include <rpp_ros_interfaces/msg/numeric_field.hpp>
 
 #include <ament_index_cpp/get_package_share_path.hpp>
 #include <algorithm>
@@ -16,32 +17,25 @@ namespace rpp_localization
 namespace h = ros_helpers;
 namespace c = rpp_interfaces::contract;
 namespace messages = rpp_ros_interfaces::msg;
+namespace
+{
+constexpr char metrics_name[] = "runtime_metrics";
+}  // namespace
 
 EstimatorScriptNode::EstimatorScriptNode(const rclcpp::NodeOptions& options, EstimatorNodeDefaults defaults)
 : Node("estimator_script", options), defaults_(std::move(defaults))
 {
   activate_on_start_ = h::parameter(*this, "activate_on_start", true);
-  predict_current_ = h::parameter(*this, "predict_to_current_time", true);
-  initialize_from_measurement_ = h::parameter(*this, "initialize_from_measurement", true);
   const auto frequency = h::parameter(*this, "frequency", 30.0);
   const auto publish_frequency = h::parameter(*this, "publish_frequency", 30.0);
-  const auto timeout = h::parameter(*this, "input_timeout_sec", 0.5);
-  const auto sensor_timeout = h::parameter(*this, "sensor_timeout", 0.0);
   const auto capacity = h::parameter<std::int64_t>(*this, "queue_capacity", 128);
   if (!std::isfinite(frequency) || frequency <= 0.0 || frequency > 1e9 ||
     !std::isfinite(publish_frequency) || publish_frequency <= 0.0 || publish_frequency > 1e9 ||
-    !std::isfinite(timeout) || timeout <= 0.0 || timeout > 1e9 ||
-    !std::isfinite(sensor_timeout) || sensor_timeout < 0.0 || sensor_timeout > 1e9 || capacity < 1 || capacity > 4096) {
-    throw std::invalid_argument("Invalid frequency, timeouts or queue_capacity");
+    capacity < 1 || capacity > 4096)
+  {
+    throw std::invalid_argument("Invalid frequency or queue_capacity");
   }
   worker_period_ = std::chrono::nanoseconds(static_cast<std::int64_t>(1e9 / frequency));
-  const bool profile = h::parameter(*this, "benchmark.enabled", false);
-  if (profile && !benchmark_metrics_compiled) {
-    throw std::invalid_argument("Benchmark metrics require RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS=ON");
-  }
-  benchmark_.configure(profile, worker_period_.count());
-  input_timeout_ = static_cast<std::uint64_t>(timeout * 1e9);
-  sensor_timeout_ = static_cast<std::uint64_t>(sensor_timeout * 1e9);
   queue_capacity_ = static_cast<std::size_t>(capacity);
   const auto execution = h::parameter<std::string>(*this, "replay_execution", "ros");
   const auto replay_capacity = h::parameter<std::int64_t>(*this, "replay_queue_capacity", 4096);
@@ -50,9 +44,6 @@ EstimatorScriptNode::EstimatorScriptNode(const rclcpp::NodeOptions& options, Est
     replay_events < 1 || replay_events > 4096) {throw std::invalid_argument("Invalid replay execution or queue parameters");}
   replay_on_ros_ = execution == "ros"; replay_capacity_ = static_cast<std::size_t>(replay_capacity);
   replay_events_per_tick_ = static_cast<std::size_t>(replay_events);
-  h::parameter(*this, "initial_state", std::vector<double>{});
-  h::parameter(*this, "initial_covariance", std::vector<double>{});
-  h::parameter(*this, "process_noise_density", std::vector<double>{});
   estimate_publisher_ = create_publisher<Estimate>("~/estimate", rclcpp::QoS(10));
   if (h::parameter(*this, "publish_numeric_state", true)) {
     state_publisher_ = create_publisher<messages::NumericSample>("~/state", rclcpp::QoS(10));
@@ -61,7 +52,21 @@ EstimatorScriptNode::EstimatorScriptNode(const rclcpp::NodeOptions& options, Est
   adapter_runtime_ = rpp_ros2::bind_adapter_runtime(*this,
     h::parameter<std::string>(*this, "adapter_runtime_group", "default"));
   pending_measurements_.reserve(queue_capacity_);
-  build_runtime(); prepare();
+  benchmark_.configure(
+    h::parameter(*this, "benchmark.enabled", false), worker_period_.count());
+  build_runtime();
+  predict_current_ = h::parameter(*this, "predict_to_current_time", true);
+  initialize_from_measurement_ = h::parameter(*this, "initialize_from_measurement", true);
+  const auto input_timeout = h::parameter(*this, "input_timeout_sec", 0.5);
+  const auto sensor_timeout = h::parameter(*this, "sensor_timeout", 0.0);
+  if (!std::isfinite(input_timeout) || input_timeout <= 0.0 || input_timeout > 1e9 ||
+    !std::isfinite(sensor_timeout) || sensor_timeout < 0.0 || sensor_timeout > 1e9)
+  {
+    throw std::invalid_argument("Invalid localization input_timeout_sec or sensor_timeout");
+  }
+  input_timeout_ = static_cast<std::uint64_t>(input_timeout * 1e9);
+  sensor_timeout_ = static_cast<std::uint64_t>(sensor_timeout * 1e9);
+  prepare();
   prepare_measurement_sources(activate_on_start_);
   if (h::parameter(*this, "expose_navigation_topics", defaults_.expose_navigation)) {navigation_ = std::make_unique<NavigationInterface>(*this);}
   rpp_ros2::SlotManagerRosCallbacks callbacks;
@@ -99,6 +104,8 @@ EstimatorScriptNode::EstimatorScriptNode(const rclcpp::NodeOptions& options, Est
       status(accepted ? c::CODE_OK : c::CODE_NOT_READY);
     });
   if (benchmark_.enabled()) {
+    benchmark_timer_ = create_wall_timer(
+      std::chrono::seconds(1), [this] {publish_runtime_metrics();});
     benchmark_service_ = create_service<std_srvs::srv::Trigger>("~/benchmark_stats",
       [this](std_srvs::srv::Trigger::Request::SharedPtr,
         std_srvs::srv::Trigger::Response::SharedPtr response) {
@@ -127,7 +134,7 @@ EstimatorScriptNode::EstimatorScriptNode(const rclcpp::NodeOptions& options, Est
 
 EstimatorScriptNode::~EstimatorScriptNode()
 {
-  timer_.reset(); replay_timer_.reset();
+  timer_.reset(); replay_timer_.reset(); benchmark_timer_.reset();
   {
     std::lock_guard<std::mutex> lock(wake_mutex_);
     stop_.store(true, std::memory_order_release);
@@ -174,7 +181,15 @@ void EstimatorScriptNode::build_runtime()
     "/rpp_layout" : settings.namespace_name + "/rpp_layout";
   layout_publisher_ = create_publisher<messages::ScriptGraph>(
     layout_topic, rclcpp::QoS(1).transient_local());
+  if (benchmark_.enabled()) {
+    benchmark_publisher_ = create_publisher<messages::NumericSample>(
+      settings.interface_prefix + "/" + metrics_name, rclcpp::QoS(1).transient_local());
+  }
   rpp::ConcurrentComponentRuntimeBuilder builder(*data_manager_, rpp::ClockOptions{}, true);
+  builder.set_parameter_overrides({
+      {"rpp_localization::Ekf", {{"benchmark_enabled", benchmark_.enabled()}}},
+      {"rpp_localization::Ukf", {{"benchmark_enabled", benchmark_.enabled()}}},
+    });
   builder.set_slot_manager_logger_name(h::parameter<std::string>(
     *this, "slot_manager_logger_name", defaults_.slot_manager_logger_name));
   runtime_ = std::make_unique<rpp::ConcurrentScriptRuntime>(builder.build_script({
@@ -198,20 +213,13 @@ void EstimatorScriptNode::prepare()
   }
   script_->prepare();
   replay_driver_.prepare(*runtime_, *data_manager_, replay_on_ros_, replay_capacity_, estimators);
-  const auto& state = script_->state_layout(); const auto n = state.tangent_size();
+  const auto & state = script_->state_layout();
   const auto square = h::covariance_size(state);
-  initial_state_.resize(state.size()); reset_state_.resize(state.size());
-  const auto initial = get_parameter("initial_state").as_double_array();
-  if (!initial.empty() && initial.size() != state.size()) {throw std::invalid_argument("initial_state has the wrong width");}
-  for (std::size_t index = 0; index < state.size(); ++index) {initial_state_[index] = initial.empty() ? 0.0 : initial[index];}
-  if (initial.empty()) {
-    for (std::size_t field = 0; field < state.fields().size(); ++field) {
-      if (state.fields()[field].kind == c::COORDINATE_QUATERNION) {initial_state_[state.ranges()[field].offset + 3] = 1.0;}
-    }
-  }
-  h::covariance_parameter(get_parameter("initial_covariance").as_double_array(), n, initial_covariance_, 1e-9);
+  script_->assemble_initial_state(initial_state_);
+  reset_state_.resize(state.size());
+  script_->assemble_estimator_covariance("initial_covariance", 1e-9, initial_covariance_);
   reset_covariance_.resize(square);
-  h::covariance_parameter(get_parameter("process_noise_density").as_double_array(), n, density_, 0.0);
+  script_->assemble_estimator_covariance("process_noise_density", 0.0, density_);
   q_.resize(square); input_.resize(script_->input_layout().size()); prediction_input_.resize(input_.size());
   for (std::size_t index = 0; index < input_.size(); ++index) {input_[index] = 0.0;}
   input_ready_ = input_.empty(); input_time_ = input_dt_ = 0;
@@ -282,6 +290,19 @@ void EstimatorScriptNode::publish_layout() try
   description.source = layout_source_;
   description.revision = revision_;
   Writer graph(description);
+  if (benchmark_publisher_) {
+    auto & port = graph.port(
+      "", metrics_name, metrics_name, Port::DIRECTION_OUTPUT, {},
+      benchmark_publisher_->get_topic_name(), "rpp_ros_interfaces/msg/NumericSample");
+    port.role = "Runtime metrics";
+    for (auto & name : BenchmarkTiming::field_names()) {
+      auto & field = port.layout.fields.emplace_back();
+      field.name = std::move(name);
+      field.coordinate_kind = messages::NumericField::COORDINATE_EUCLIDEAN;
+      field.offset = port.layout.value_count++;
+      field.width = 1;
+    }
+  }
   const auto & context = runtime_->get_context();
   const auto put = [&](const std::string & owner, const std::string & name,
     std::uint8_t direction, const auto & fields, const std::string & role)
@@ -631,6 +652,7 @@ void EstimatorScriptNode::run_worker()
   }
   using Clock = std::chrono::steady_clock;
   auto deadline = Clock::now();
+  auto next_metrics = deadline;
   while (!stop_.load(std::memory_order_acquire)) {
     {
       std::unique_lock<std::mutex> lock(wake_mutex_);
@@ -649,6 +671,14 @@ void EstimatorScriptNode::run_worker()
     }
     std::unique_lock<std::mutex> execution(execution_mutex_, std::try_to_lock);
     if (!execution.owns_lock()) {deadline = Clock::now() + worker_period_; continue;}
+    if (benchmark_.enabled() && Clock::now() >= next_metrics) {
+      const auto values = benchmark_.worker_values();
+      std::unique_lock<std::mutex> snapshot(benchmark_snapshot_mutex_, std::try_to_lock);
+      if (snapshot.owns_lock()) {
+        benchmark_snapshot_ = values;
+        next_metrics = Clock::now() + std::chrono::seconds(1);
+      }
+    }
     BenchmarkTiming::Scope batch(benchmark_, BenchmarkTiming::Operation::Estimation,
       benchmark_.enabled() && configured_ && enabled_ && initialized_ && script_->is_active());
     try {
@@ -684,6 +714,23 @@ void EstimatorScriptNode::run_worker()
     }
     if (Clock::now() >= deadline) {deadline = Clock::now() + worker_period_;}
   }
+}
+
+void EstimatorScriptNode::publish_runtime_metrics()
+{
+  std::optional<BenchmarkTiming::Values> values;
+  {
+    std::lock_guard<std::mutex> lock(benchmark_snapshot_mutex_);
+    values.swap(benchmark_snapshot_);
+  }
+  if (!values) {return;}
+  // The replay timer and this timer share the node's mutually exclusive callback group.
+  benchmark_.append_replay_values(*values);
+  messages::NumericSample sample;
+  sample.stamp = now();
+  sample.interface_name = metrics_name;
+  sample.values.assign(values->begin(), values->end());
+  benchmark_publisher_->publish(sample);
 }
 
 void EstimatorScriptNode::publish_estimate()

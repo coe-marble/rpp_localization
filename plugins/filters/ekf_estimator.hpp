@@ -1,19 +1,21 @@
 #pragma once
-#include "shared_estimator_base.hpp"
 #include <rpp_localization/estimation/ekf.hpp>
+#include <rpp_localization/estimation/shared_estimator.hpp>
 
-template<bool CollectMetrics>
-class EkfBase : public SharedEstimatorBase<CollectMetrics>
+class Ekf final : public rpp_localization::estimation::SharedEstimatorBase
 {
 public:
-  using ParameterDescription = typename SharedEstimatorBase<CollectMetrics>::ParameterDescription;
-  using FieldsDesc = typename SharedEstimatorBase<CollectMetrics>::FieldsDesc;
   RPP_COMPONENTS({"model", "List[rpp_interfaces::Model]"})
   RPP_PARAMETERS(
-    ParameterDescription::template create<std::vector<FieldsDesc>>("measurements", std::vector<FieldsDesc>{}),
-    ParameterDescription::template create<std::vector<double>>("mahalanobis_thresholds", std::vector<double>{}),
-    ParameterDescription::template create<std::int64_t>("history_capacity", 512),
-    ParameterDescription::template create<std::string>("replay_noise_policy", "reject_split")
+    ParameterDescription::create<std::vector<FieldsDesc>>("measurements",
+    std::vector<FieldsDesc>{}),
+    ParameterDescription::create<std::vector<double>>("mahalanobis_thresholds", {}, false),
+    ParameterDescription::create<std::vector<double>>("process_noise_density"),
+    ParameterDescription::create<std::vector<double>>("initial_covariance"),
+    ParameterDescription::create<std::vector<double>>("initial_state"),
+    ParameterDescription::create<bool>("benchmark_enabled", false),
+    ParameterDescription::create<std::int64_t>("history_capacity", 512),
+    ParameterDescription::create<std::string>("replay_noise_policy", "reject_split")
   )
 protected:
   std::uint8_t required_process_features() const override
@@ -26,8 +28,6 @@ protected:
     const rpp::ComponentContext&) override
   {
     namespace e = rpp_localization::estimation;
-    return std::make_unique<e::EkfImplementation<CollectMetrics>>(model, observations, this->metrics_sink());
+    return std::make_unique<e::Ekf>(model, observations, metrics_sink());
   }
 };
-
-class Ekf final : public EkfBase<false> {};

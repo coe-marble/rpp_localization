@@ -10,9 +10,10 @@
 #include <rpp_cpp/component_runtime_builder.hpp>
 
 #include <optional>
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <tuple>
-#include <type_traits>
 #include <atomic>
 
 namespace rpp_localization::estimation
@@ -21,10 +22,7 @@ namespace rpp_localization::estimation
 // Optional common adapter for filters that own a Gaussian posterior. Algorithms
 // supply a numerical core and capability requirements. Normal script operations
 // use the public Estimator interface; benchmark snapshots optionally inspect
-// this common base. The metrics policy is fixed when the plugin is compiled.
-// Bump this native ABI tag when estimator or replay storage changes. Node-side
-// casts must reject plugins built against an incompatible memory layout.
-template<bool CollectMetrics, std::uint32_t NativeAbiVersion = 3>
+// this common base. Metrics collection is selected by the RPP profile.
 class SharedEstimatorBase : public rpp_interfaces::Estimator
 {
   using Binding = rpp_localization::estimation::shared::CompositeModelBinding;
@@ -33,7 +31,7 @@ class SharedEstimatorBase : public rpp_interfaces::Estimator
   using Vector = rpp_localization::estimation::Vector;
   using Matrix = rpp_localization::estimation::Matrix;
   using Core = rpp_localization::estimation::GaussianFilter;
-  using ReplayEventInfo = typename ReplayImplementation<CollectMetrics>::EventInfo;
+  using ReplayEventInfo = Replay::EventInfo;
 public:
   using ParameterDescription = rpp::params::ParameterDescription;
   using FieldsDesc = rpp_schema::rpp_interfaces::FieldListDesc_Native;
@@ -45,6 +43,9 @@ public:
     if (active_) {return rpp::CallbackResult::failure("Deactivate the estimator before configuring");}
     clear_prepared();
     context_ = &context;
+    if (context.get_parameter<bool>("benchmark_enabled")) {
+      metrics_ = std::make_unique<ExecutionMetrics>();
+    }
     binding_ = std::make_unique<Binding>(context, required_process_features());
 
     auto requested = context.get_parameter<std::vector<FieldsDesc>>("measurements");
@@ -56,9 +57,8 @@ public:
       }
     }
     const auto thresholds = context.get_parameter<std::vector<double>>("mahalanobis_thresholds");
-    if (!thresholds.empty() && thresholds.size() != requested.size()) {
-      return rpp::CallbackResult::failure("Provide one gating threshold per measurement layout");
-    }
+    const auto validation = validate_thresholds(thresholds, requested.size());
+    if (!validation.success) {return validation;}
     const auto observation_features = required_observation_features();
     std::vector<rpp_localization::estimation::ObservationBinding> native_bindings;
     observations_.reserve(requested.size());
@@ -82,6 +82,9 @@ public:
       return rpp::CallbackResult::failure("Replay storage exceeds capacity; reduce history_capacity or state width");
     }
     bindings_ = std::move(native_bindings);
+    for (auto & observation : bindings_) {
+      observation.live_threshold = &observation.mahalanobis_threshold;
+    }
     history_capacity_ = static_cast<std::size_t>(capacity);
     noise_policy_ = policy == "constant_rate" ? rpp_localization::estimation::ReplayNoise::constant_rate :
       rpp_localization::estimation::ReplayNoise::reject_split;
@@ -93,6 +96,43 @@ public:
     input_cached_ = input_cache_.size() == 0;
     estimates_.prepare(static_cast<std::size_t>(n), static_cast<std::size_t>(n * n));
     configured_ = true;
+    return {};
+  }
+
+  rpp::CallbackResult on_override_parameters(const rpp::params::Parameters & changes) override
+  {
+    if (!changes.contains("mahalanobis_thresholds")) {return {};}
+    const auto thresholds = changes.get<std::vector<double>>("mahalanobis_thresholds");
+    if (!std::all_of(thresholds.begin(), thresholds.end(), [](double threshold) {
+        return std::isfinite(threshold);
+      }))
+    {
+      return rpp::CallbackResult::failure(
+        "Live Mahalanobis thresholds must be finite; use an empty list to disable gating");
+    }
+    const auto validation = validate_thresholds(
+      thresholds, configured_ ? observations_.size() : thresholds.size());
+    if (!validation.success || !configured_) {return validation;}
+    const auto threshold = [&](std::size_t index) {
+        return thresholds.empty() ? std::numeric_limits<double>::infinity() : thresholds[index];
+      };
+    bool changed = false;
+    for (std::size_t index = 0; index < bindings_.size(); ++index) {
+      changed = changed || bindings_[index].mahalanobis_threshold != threshold(index);
+    }
+    if (!changed) {return {};}
+
+    // The slot owner quiesces calls before this callback. Start history at the
+    // current posterior so delayed events cannot replay earlier gate decisions.
+    auto & live = execution();
+    if (live.replay_ && live.core_->initialized()) {
+      live.replay_->reset(live.input_cache_, live.input_dt_);
+    }
+    cancel_replay();
+    for (std::size_t index = 0; index < bindings_.size(); ++index) {
+      bindings_[index].mahalanobis_threshold = threshold(index);
+      if (replica_) {replica_->bindings_[index].mahalanobis_threshold = threshold(index);}
+    }
     return {};
   }
 
@@ -183,11 +223,11 @@ public:
       if (!accepted_code(code)) {return code;}
       if (!async_->active()) {
         if (time < live.replay_->oldest_time()) {
-          if constexpr (CollectMetrics) {++live.metrics_.late_measurements;}
+          if (live.metrics_) {++live.metrics_->late_measurements;}
           return c::CODE_STALE_INPUT;
         }
         if (!async_->start([&] {return live.fork_replay_to(idle_instance());})) {return c::CODE_NOT_READY;}
-        if constexpr (CollectMetrics) {++replay_jobs_started_;}
+        if (metrics_) {++replay_jobs_started_;}
       }
       return async_->record(AsyncReplay::Kind::Correct, index, measurement, covariance, time) ?
         c::CODE_LIMITED : c::CODE_BUDGET_EXCEEDED;
@@ -277,16 +317,14 @@ public:
 
   std::optional<ExecutionMetrics> execution_metrics() const
   {
-    if constexpr (CollectMetrics) {
-      auto result = metrics_;
-      if (replica_) {result.merge(replica_->metrics_);}
-      result.replay_jobs_started = replay_jobs_started_;
-      result.replay_role_switches = replay_role_switches_;
-      result.replay_jobs_cancelled = replay_jobs_cancelled_;
-      result.replay_pending = replay_phase() != AsyncReplay::Phase::Idle;
-      return result;
-    }
-    else {return std::nullopt;}
+    if (!metrics_) {return std::nullopt;}
+    auto result = *metrics_;
+    if (replica_ && replica_->metrics_) {result.merge(*replica_->metrics_);}
+    result.replay_jobs_started = replay_jobs_started_;
+    result.replay_role_switches = replay_role_switches_;
+    result.replay_jobs_cancelled = replay_jobs_cancelled_;
+    result.replay_pending = replay_phase() != AsyncReplay::Phase::Idle;
+    return result;
   }
 
   bool replay_enabled() const noexcept {return configured_ && replay_ != nullptr;}
@@ -316,6 +354,13 @@ public:
     if (active_ || !configured_ || !replay_) {throw std::logic_error("Prepare replay while configured and inactive, with history enabled");}
     if (queue_capacity < 1 || queue_capacity > 4096) {throw std::invalid_argument("Replay queue capacity must be 1..4096");}
     rpp::ConcurrentComponentRuntimeBuilder builder(data);
+    builder.set_parameter_overrides({
+      {request.plugin_name, {{"benchmark_enabled", static_cast<bool>(metrics_)}}}});
+    const auto & context = context_->get_parameter_context();
+    if (context.contains("namespace")) {
+      builder.set_parameter_context(
+        rpp::params::Parameters({{"namespace", context.get<std::string>("namespace")}}));
+    }
     auto runtime = std::make_unique<rpp::ConcurrentComponentRuntime>(builder.build_component(request));
     runtime->configure().require_success("Replay estimator configuration");
     auto* peer = dynamic_cast<SharedEstimatorBase*>(runtime->get_instance<rpp_interfaces::Estimator>().get());
@@ -349,7 +394,7 @@ public:
     if (!async_ || !async_->try_switch([this] {
         auto* next = &idle_instance(); running_.store(next, std::memory_order_release);
       })) {return false;}
-    if constexpr (CollectMetrics) {++replay_role_switches_;}
+    if (metrics_) {++replay_role_switches_;}
     return true;
   }
 
@@ -419,7 +464,7 @@ public:
   void cancel_replay()
   {
     if (async_) {
-      if constexpr (CollectMetrics) {if (async_->phase() != AsyncReplay::Phase::Idle) {++replay_jobs_cancelled_;}}
+      if (metrics_ && async_->phase() != AsyncReplay::Phase::Idle) {++replay_jobs_cancelled_;}
       async_->reset();
     }
   }
@@ -432,13 +477,24 @@ protected:
     const std::vector<rpp_localization::estimation::ObservationBinding>& observations,
     const rpp::ComponentContext& context) = 0;
 
-  ExecutionMetrics* metrics_sink() noexcept
-  {
-    if constexpr (CollectMetrics) {return &metrics_;}
-    else {return nullptr;}
-  }
+  ExecutionMetrics * metrics_sink() noexcept {return metrics_.get();}
 
 private:
+  static rpp::CallbackResult validate_thresholds(
+    const std::vector<double> & thresholds, std::size_t measurements)
+  {
+    if (!thresholds.empty() && thresholds.size() != measurements) {
+      return rpp::CallbackResult::failure("Provide one gating threshold per measurement layout");
+    }
+    if (!std::all_of(thresholds.begin(), thresholds.end(), [](double threshold) {
+        return threshold >= 0.0;
+      }))
+    {
+      return rpp::CallbackResult::failure("Mahalanobis thresholds must be nonnegative and not NaN");
+    }
+    return {};
+  }
+
   static bool accepted_code(std::uint8_t code)
   {return code == rpp_interfaces::contract::CODE_OK || code == rpp_interfaces::contract::CODE_LIMITED;}
   SharedEstimatorBase& execution() const {return *running_.load(std::memory_order_acquire);}
@@ -450,12 +506,12 @@ private:
     core_ = create_filter(*binding_, bindings_, *context_);
     if (!core_) {throw std::logic_error("Filter factory returned no numerical core");}
     if (history_capacity_) {
-      replay_ = std::make_unique<ReplayImplementation<CollectMetrics>>(*core_, bindings_, binding_->input_size(),
+      replay_ = std::make_unique<Replay>(*core_, bindings_, binding_->input_size(),
         history_capacity_, noise_policy_, metrics_sink());
     }
     const auto make_validator = [&](Eigen::Index size) {
-      return std::make_unique<s::CovarianceValidatorImplementation<CollectMetrics>>(size, metrics_sink());
-    };
+        return std::make_unique<s::CovarianceValidator>(size, metrics_sink());
+      };
     covariance_validator_ = make_validator(binding_->state_space().size());
     for (auto& observation : observations_) {observation->validator = make_validator(observation->measurement.size());}
   }
@@ -469,22 +525,22 @@ private:
     async_.reset();
     replay_.reset(); core_.reset(); observations_.clear(); binding_.reset(); estimates_.clear();
     bindings_.clear(); covariance_validator_.reset();
-    if constexpr (CollectMetrics) {metrics_ = {};}
+    metrics_.reset();
     replay_jobs_started_ = replay_role_switches_ = replay_jobs_cancelled_ = 0;
   }
 
   const rpp::ComponentContext* context_{nullptr};
+  std::unique_ptr<ExecutionMetrics> metrics_;
   std::unique_ptr<Binding> binding_;
   std::vector<std::unique_ptr<Observation>> observations_;
   std::unique_ptr<Core> core_;
-  std::unique_ptr<ReplayImplementation<CollectMetrics>> replay_;
+  std::unique_ptr<Replay> replay_;
   std::vector<rpp_localization::estimation::ObservationBinding> bindings_;
   std::size_t history_capacity_{0};
   rpp_localization::estimation::ReplayNoise noise_policy_{rpp_localization::estimation::ReplayNoise::reject_split};
   Vector state_work_, input_work_, input_cache_;
   Matrix covariance_work_;
-  std::unique_ptr<shared::CovarianceValidatorImplementation<CollectMetrics>> covariance_validator_;
-  std::conditional_t<CollectMetrics, ExecutionMetrics, std::nullptr_t> metrics_{};
+  std::unique_ptr<shared::CovarianceValidator> covariance_validator_;
   Pool estimates_;
   std::uint64_t input_dt_{0};
   bool configured_{false}, active_{false}, input_cached_{false};

@@ -133,6 +133,7 @@ private:
   void build_runtime();
   void prepare();
   void publish_layout();
+  void publish_runtime_metrics();
   void prepare_measurement_sources(bool activate = false);
   void clear_source_measurements();
   void poll_measurements();
@@ -200,6 +201,8 @@ private:
   std::atomic<std::uint8_t> worker_status_{0};
   std::thread worker_;
   BenchmarkTiming benchmark_;
+  std::mutex benchmark_snapshot_mutex_;
+  std::optional<BenchmarkTiming::Values> benchmark_snapshot_;
   WorkerMetrics worker_metrics_;
   estimation::ScriptReplay replay_driver_;
   bool replay_on_ros_{true};
@@ -217,6 +220,8 @@ private:
   rclcpp::Publisher<rpp_ros_interfaces::msg::ScriptGraph>::SharedPtr layout_publisher_;
   rclcpp::Publisher<Estimate>::SharedPtr estimate_publisher_;
   rclcpp::Publisher<rpp_ros_interfaces::msg::NumericSample>::SharedPtr state_publisher_;
+  rclcpp::Publisher<rpp_ros_interfaces::msg::NumericSample>::SharedPtr benchmark_publisher_;
+  rclcpp::TimerBase::SharedPtr benchmark_timer_;
   rclcpp::Publisher<rpp_ros_interfaces::msg::EstimatorStatus>::SharedPtr status_publisher_;
   rclcpp::Subscription<rpp_ros_interfaces::msg::EstimatorInput>::SharedPtr input_subscription_;
   rclcpp::Service<rpp_ros_interfaces::srv::ResetEstimate>::SharedPtr reset_service_;

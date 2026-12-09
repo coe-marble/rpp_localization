@@ -16,6 +16,10 @@ for _group in (tuple(range(6)), tuple(range(6, 12)), tuple(range(12, 15))):
         _LAYOUTS.append(dict(fields=[_field(axis) for bit, axis in enumerate(_group) if _mask & (1 << bit)]))
 
 class ComponentParameters:
+    process_noise_density = [
+        0.05, 0.05, 0.06, 0.03, 0.03, 0.06, 0.025, 0.025, 0.04,
+        0.01, 0.01, 0.02, 0.01, 0.01, 0.015,
+    ]
     measurements = _LAYOUTS
     mahalanobis_thresholds = []
     history_capacity = 512

@@ -135,6 +135,11 @@ struct ObservationBinding
 {
   const ObservationModel* model;
   double mahalanobis_threshold;
+  // Prepared estimator bindings may provide a stable value shared by filter workspaces.
+  const double * live_threshold{nullptr};
+
+  double gating_threshold() const noexcept
+  {return live_threshold ? *live_threshold : mahalanobis_threshold;}
 };
 
 // A configured state-subset observation, including angular residual routing.

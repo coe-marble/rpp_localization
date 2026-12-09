@@ -4,6 +4,7 @@
 #include <rpp_cpp/plugin.hpp>
 #include <rpp_plugin_types/rpp_interfaces/Estimator.hpp>
 #include <rpp_interfaces/signal_router.hpp>
+#include <rpp_localization/estimation/rpp_support.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -468,6 +469,61 @@ public:
   const FieldLayout & state_layout() const {return state_layout_;}
   const FieldLayout & input_layout() const {return input_layout_;}
   const std::vector<FieldLayout> & measurement_layouts() const {return measurement_layouts_;}
+
+  void assemble_initial_state(rpp::List<double> & state) const
+  {
+    state.resize(state_layout_.size());
+    for (const auto & block : blocks_) {
+      const auto & child = context_.get_subcomponent_context("estimator", block.name);
+      const auto initial = child.find_parameter<std::vector<double>>("initial_state");
+      const auto & layout = block.binding.state_layout();
+      if (initial && !initial->empty()) {
+        if (initial->size() != layout.size() || !layout.valid_row(*initial)) {
+          throw std::invalid_argument(
+                  "Estimator '" + block.name + "' initial_state must match its state layout");
+        }
+        for (std::size_t index = 0; index < initial->size(); ++index) {
+          state[block.state_offset + index] = (*initial)[index];
+        }
+      } else {
+        for (std::size_t index = 0; index < layout.size(); ++index) {
+          state[block.state_offset + index] = 0.0;
+        }
+        for (std::size_t field = 0; field < layout.fields().size(); ++field) {
+          if (layout.fields()[field].kind == c::COORDINATE_QUATERNION) {
+            state[block.state_offset + layout.ranges()[field].offset + 3] = 1.0;
+          }
+        }
+      }
+    }
+  }
+
+  void assemble_estimator_covariance(
+    const std::string & parameter, double default_diagonal, rpp::List<double> & covariance) const
+  {
+    const auto width = state_layout_.tangent_size();
+    const std::vector<double> defaults;
+    covariance.resize(width * width);
+    for (std::size_t index = 0; index < covariance.size(); ++index) {covariance[index] = 0.0;}
+    for (const auto & block : blocks_) {
+      const auto & child = context_.get_subcomponent_context("estimator", block.name);
+      try {
+        const auto values = child.find_parameter<std::vector<double>>(parameter);
+        const auto matrix = estimation::shared::parse_covariance_parameter(
+          values ? *values : defaults, block.tangent_width, default_diagonal);
+        for (std::size_t row = 0; row < block.tangent_width; ++row) {
+          for (std::size_t column = 0; column < block.tangent_width; ++column) {
+            covariance[(block.tangent_offset + row) * width + block.tangent_offset + column] =
+              matrix(row, column);
+          }
+        }
+      } catch (const std::exception & error) {
+        throw std::invalid_argument(
+                "Estimator '" + block.name + "' parameter '" + parameter + "': " + error.what());
+      }
+    }
+  }
+
   std::pair<const std::string &, std::uint32_t> measurement_port(std::size_t index) const
   {
     const auto [block, port] = measurements_.at(index);

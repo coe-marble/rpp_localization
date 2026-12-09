@@ -25,21 +25,17 @@ struct UkfOptions
   UkfCorrection correction{UkfCorrection::legacy};
 };
 
-template<bool CollectMetrics>
-class UkfImplementation final : public GaussianFilter
+class Ukf final : public GaussianFilter
 {
 public:
-  UkfImplementation(const ProcessModel& process, const std::vector<ObservationBinding>& observations,
-    UkfOptions options = {}, ExecutionMetrics* metrics = nullptr)
-  : GaussianFilter(process), options_(options), count_(2 * size_ + 1),
+  Ukf(
+    const ProcessModel & process, const std::vector<ObservationBinding> & observations,
+    UkfOptions options = {}, ExecutionMetrics * metrics = nullptr)
+  : GaussianFilter(process, metrics), options_(options), count_(2 * size_ + 1),
     weights_(count_), covariance_weights_(count_), sigma_(size_, count_),
     projected_sigma_(size_, count_), retained_sigma_(size_, count_),
     scaled_covariance_(size_, size_), root_(size_, size_), llt_(size_), delta_(size_)
   {
-    if constexpr (CollectMetrics) {
-      if (!metrics) {throw std::invalid_argument("Instrumented UKF requires a metrics sink");}
-      metrics_ = metrics;
-    }
     const double lambda = options.alpha * options.alpha * (size_ + options.kappa) - size_;
     scale_ = size_ + lambda;
     if (!std::isfinite(options.alpha) || options.alpha <= 0.0 || !std::isfinite(options.kappa) ||
@@ -65,7 +61,7 @@ public:
   Status predict(VectorIn input, MatrixIn process_covariance, TimeNs time,
     TimeNs dt, TimeNs input_dt = 0) override
   {
-    if constexpr (CollectMetrics) {++metrics_->core_predictions;}
+    if (metrics_) {++metrics_->core_predictions;}
     const auto status = prediction_input(input, process_covariance, time, dt);
     if (status != Status::ok) {
       return status;
@@ -105,7 +101,7 @@ public:
   Status correct(std::size_t observation, VectorIn measurement, MatrixIn measurement_covariance,
     VectorIn input, TimeNs time, TimeNs input_dt = 0) override
   {
-    if constexpr (CollectMetrics) {++metrics_->core_corrections;}
+    if (metrics_) {++metrics_->core_corrections;}
     if (observation >= corrections_.size()) {
       return Status::invalid_input;
     }
@@ -115,9 +111,7 @@ public:
     if (status != Status::ok) {
       return status;
     }
-    if constexpr (CollectMetrics) {
-      if (time < time_) {++metrics_->late_measurements;}
-    }
+    if (metrics_ && time < time_) {++metrics_->late_measurements;}
     const bool use_retained = retained_current_ && options_.correction == UkfCorrection::legacy;
     if (!use_retained && !generate_sigma_points()) {
       return Status::numerical_failure;
@@ -131,7 +125,7 @@ public:
           })) {return Status::model_failure;}
       }
     } else {
-      if constexpr (CollectMetrics) {++metrics_->projected_corrections;}
+      if (metrics_) {++metrics_->projected_corrections;}
       for (Eigen::Index row = 0; row < work.space.size(); ++row) {
         work.sigma.row(row) = points.row(work.projection[static_cast<std::size_t>(row)]);
       }
@@ -167,7 +161,7 @@ public:
     if (!work.weighted.allFinite() || !std::isfinite(squared_distance) || squared_distance < 0.0) {
       return Status::numerical_failure;
     }
-    if (!gate(squared_distance, work.binding.mahalanobis_threshold)) {
+    if (!gate(squared_distance, work.binding.gating_threshold())) {
       return Status::gated;
     }
     solve_transposed(work.ldlt, work.cross_covariance, work.gain_transpose, work.weighted);
@@ -304,7 +298,5 @@ private:
   bool retained_current_{false};
   std::vector<Correction> corrections_;
 };
-using Ukf = UkfImplementation<false>;
-using ProfiledUkf = UkfImplementation<true>;
 
 }  // namespace rpp_localization::estimation

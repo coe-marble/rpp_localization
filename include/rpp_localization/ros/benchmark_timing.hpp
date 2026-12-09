@@ -8,31 +8,70 @@
 #include <ostream>
 #include <sstream>
 #include <string>
+#include <vector>
 #include <rpp_localization/estimation/replay_statistics.hpp>
 
 namespace rpp_localization
 {
-#ifndef RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS
-#define RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS 0
-#endif
-inline constexpr bool benchmark_metrics_compiled = RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS != 0;
 // Optional benchmark instrumentation. Each operation has one execution owner:
-// the generic worker owns Estimation/Predict/Correct and the ROS executor owns
-// Replay. The stats service
-// quiesces the worker and serializes between ROS callbacks. Recording neither
-// allocates nor locks. Histograms give upper bounds within 6.25% above 16 ns.
+// the generic worker owns Estimation/Predict/Correct and queue wait, and the
+// ROS executor owns Replay. The JSON service reads both with the worker paused.
+// Recording neither allocates nor locks. Histograms give upper bounds within 6.25% above 16 ns.
 class BenchmarkTiming
 {
 public:
   enum class Operation : std::size_t {Estimation, Predict, Correct, Replay};
 
+private:
+  static constexpr std::array<const char *, 4> names_{"estimation", "predict", "correct", "replay"};
+  static constexpr std::array<const char *, 4> statistics_{
+    "count", "mean_ms", "p99_upper_ms", "max_ms"};
+  static constexpr std::array<const char *, 2> clocks_{"wall", "cpu"};
+  static constexpr std::size_t counter_count_ = 2;
+
+public:
+  using Values = std::array<double,
+      counter_count_ + (names_.size() * clocks_.size() + 1) * statistics_.size()>;
+
+  static std::vector<std::string> field_names()
+  {
+    std::vector<std::string> fields{"batch_budget_ms", "batch_budget_overruns"};
+    fields.reserve(Values{}.size());
+    for (const auto * name : names_) {
+      for (const auto * clock : clocks_) {
+        for (const auto * statistic : statistics_) {
+          fields.push_back(std::string(name) + "." + clock + "." + statistic);
+        }
+      }
+    }
+    for (const auto * statistic : statistics_) {
+      fields.push_back(std::string("queue_wait.") + statistic);
+    }
+    return fields;
+  }
+
+  Values worker_values() const noexcept
+  {
+    Values values{static_cast<double>(budget_ns_) * 1e-6, static_cast<double>(budget_overruns_)};
+    for (std::size_t i = 0; i < static_cast<std::size_t>(Operation::Replay); ++i) {
+      write_operation_values(values, i);
+    }
+    queue_wait_.write_values(values.end() - statistics_.size());
+    return values;
+  }
+
+  void append_replay_values(Values & values) const noexcept
+  {
+    write_operation_values(values, static_cast<std::size_t>(Operation::Replay));
+  }
+
   void configure(bool enabled, std::uint64_t budget_ns)
   {
-    enabled_ = benchmark_metrics_compiled && enabled;
+    enabled_ = enabled;
     budget_ns_ = budget_ns;
   }
 
-  bool enabled() const noexcept {return benchmark_metrics_compiled && enabled_;}
+  bool enabled() const noexcept {return enabled_;}
 
   static std::uint64_t wall_now() noexcept
   {
@@ -44,25 +83,22 @@ public:
   {
   public:
     Scope(BenchmarkTiming& owner, Operation operation, bool active = true) noexcept
-    : owner_(nullptr), operation_(operation)
+    : owner_(owner.enabled_ && active ? &owner : nullptr), operation_(operation)
     {
-      if constexpr (benchmark_metrics_compiled) {
-        owner_ = owner.enabled_ && active ? &owner : nullptr;
-        if (owner_) {wall_ = wall_now(); cpu_ = cpu_now();}
-      }
+      if (owner_) {wall_ = wall_now(); cpu_ = cpu_now();}
     }
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
     ~Scope()
     {
-      if constexpr (benchmark_metrics_compiled) {
-        if (!owner_) {return;}
-        const auto cpu = cpu_now();
-        const auto wall = wall_now() - wall_;
-        auto& samples = owner_->operations_[static_cast<std::size_t>(operation_)];
-        samples.wall.add(wall);
-        if (cpu_ && cpu >= cpu_) {samples.cpu.add(cpu - cpu_);}
-        if (operation_ == Operation::Estimation && wall > owner_->budget_ns_) {++owner_->budget_overruns_;}
+      if (!owner_) {return;}
+      const auto cpu = cpu_now();
+      const auto wall = wall_now() - wall_;
+      auto & samples = owner_->operations_[static_cast<std::size_t>(operation_)];
+      samples.wall.add(wall);
+      if (cpu_ && cpu >= cpu_) {samples.cpu.add(cpu - cpu_);}
+      if (operation_ == Operation::Estimation && wall > owner_->budget_ns_) {
+        ++owner_->budget_overruns_;
       }
     }
   private:
@@ -73,9 +109,7 @@ public:
 
   void queued(std::uint64_t enqueued_ns) noexcept
   {
-    if constexpr (benchmark_metrics_compiled) {
-      if (enabled_ && enqueued_ns) {queue_wait_.add(wall_now() - enqueued_ns);}
-    }
+    if (enabled_ && enqueued_ns) {queue_wait_.add(wall_now() - enqueued_ns);}
   }
 
   // Cold path only. A missing CPU clock is reported as zero samples, never as
@@ -87,10 +121,9 @@ public:
         << ",\"cpu_clock\":\"CLOCK_THREAD_CPUTIME_ID\",\"quantiles\":\"histogram upper bounds; <=6.25% above 16 ns\""
         << ",\"batch_budget_ns\":" << budget_ns_
         << ",\"batch_budget_overruns\":" << budget_overruns_ << ",\"operations\":{";
-    const std::array<const char*, 4> names{{"estimation", "predict", "correct", "replay"}};
-    for (std::size_t index = 0; index < names.size(); ++index) {
+    for (std::size_t index = 0; index < names_.size(); ++index) {
       if (index) {out << ',';}
-      out << '"' << names[index] << "\":{\"cpu\":";
+      out << '"' << names_[index] << "\":{\"cpu\":";
       operations_[index].cpu.write(out);
       out << ",\"wall\":";
       operations_[index].wall.write(out);
@@ -157,6 +190,14 @@ private:
       return 0;
     }
 
+    void write_values(Values::iterator output) const noexcept
+    {
+      *output++ = static_cast<double>(count);
+      *output++ = count ? static_cast<double>(total) / static_cast<double>(count) * 1e-6 : 0.0;
+      *output++ = static_cast<double>(quantile(99)) * 1e-6;
+      *output = static_cast<double>(maximum) * 1e-6;
+    }
+
     void write(std::ostream& out) const
     {
       out << "{\"count\":" << count << ",\"total_ns\":" << total
@@ -166,7 +207,14 @@ private:
     }
   };
   struct OperationSamples {Samples cpu, wall;};
-  std::array<OperationSamples, 4> operations_{};
+  void write_operation_values(Values & values, std::size_t index) const noexcept
+  {
+    auto output = values.begin() + counter_count_ + index * clocks_.size() * statistics_.size();
+    operations_[index].wall.write_values(output);
+    operations_[index].cpu.write_values(output + statistics_.size());
+  }
+
+  std::array<OperationSamples, names_.size()> operations_{};
   Samples queue_wait_;
   std::uint64_t budget_ns_{0}, budget_overruns_{0};
   bool enabled_{false};

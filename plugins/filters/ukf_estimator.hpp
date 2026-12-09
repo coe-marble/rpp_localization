@@ -1,23 +1,25 @@
 #pragma once
-#include "shared_estimator_base.hpp"
+#include <rpp_localization/estimation/shared_estimator.hpp>
 #include <rpp_localization/estimation/ukf.hpp>
 
-template<bool CollectMetrics>
-class UkfBase : public SharedEstimatorBase<CollectMetrics>
+class Ukf final : public rpp_localization::estimation::SharedEstimatorBase
 {
 public:
-  using ParameterDescription = typename SharedEstimatorBase<CollectMetrics>::ParameterDescription;
-  using FieldsDesc = typename SharedEstimatorBase<CollectMetrics>::FieldsDesc;
   RPP_COMPONENTS({"model", "List[rpp_interfaces::Model]"})
   RPP_PARAMETERS(
-    ParameterDescription::template create<std::vector<FieldsDesc>>("measurements", std::vector<FieldsDesc>{}),
-    ParameterDescription::template create<std::vector<double>>("mahalanobis_thresholds", std::vector<double>{}),
-    ParameterDescription::template create<std::int64_t>("history_capacity", 512),
-    ParameterDescription::template create<std::string>("replay_noise_policy", "reject_split"),
-    ParameterDescription::template create<double>("alpha", 0.001),
-    ParameterDescription::template create<double>("kappa", 0.0),
-    ParameterDescription::template create<double>("beta", 2.0),
-    ParameterDescription::template create<bool>("legacy_ukf_correction", true)
+    ParameterDescription::create<std::vector<FieldsDesc>>("measurements",
+    std::vector<FieldsDesc>{}),
+    ParameterDescription::create<std::vector<double>>("mahalanobis_thresholds", {}, false),
+    ParameterDescription::create<std::vector<double>>("process_noise_density"),
+    ParameterDescription::create<std::vector<double>>("initial_covariance"),
+    ParameterDescription::create<std::vector<double>>("initial_state"),
+    ParameterDescription::create<bool>("benchmark_enabled", false),
+    ParameterDescription::create<std::int64_t>("history_capacity", 512),
+    ParameterDescription::create<std::string>("replay_noise_policy", "reject_split"),
+    ParameterDescription::create<double>("alpha", 0.001),
+    ParameterDescription::create<double>("kappa", 0.0),
+    ParameterDescription::create<double>("beta", 2.0),
+    ParameterDescription::create<bool>("legacy_ukf_correction", true)
   )
 protected:
   std::uint8_t required_process_features() const override
@@ -36,8 +38,6 @@ protected:
     options.beta = context.get_parameter<double>("beta");
     options.correction = context.get_parameter<bool>("legacy_ukf_correction") ?
       e::UkfCorrection::legacy : e::UkfCorrection::innovation;
-    return std::make_unique<e::UkfImplementation<CollectMetrics>>(model, observations, options, this->metrics_sink());
+    return std::make_unique<e::Ukf>(model, observations, options, metrics_sink());
   }
 };
-
-class Ukf final : public UkfBase<false> {};

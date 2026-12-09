@@ -10,19 +10,15 @@ namespace rpp_localization::estimation
 
 // Runtime dimensions, estimator-owned posterior, and model-supplied Jacobians.
 // All storage is prepared at construction. Shape changes require reconstruction.
-template<bool CollectMetrics>
-class EkfImplementation final : public GaussianFilter
+class Ekf final : public GaussianFilter
 {
 public:
-  EkfImplementation(const ProcessModel& process, const std::vector<ObservationBinding>& observations,
-    ExecutionMetrics* metrics = nullptr)
-  : GaussianFilter(process), a_(size_, size_), projected_(size_, size_),
+  Ekf(
+    const ProcessModel & process, const std::vector<ObservationBinding> & observations,
+    ExecutionMetrics * metrics = nullptr)
+  : GaussianFilter(process, metrics), a_(size_, size_), projected_(size_, size_),
     gain_residual_(size_, size_), delta_(size_)
   {
-    if constexpr (CollectMetrics) {
-      if (!metrics) {throw std::invalid_argument("Instrumented EKF requires a metrics sink");}
-      metrics_ = metrics;
-    }
     corrections_.reserve(observations.size());
     for (const auto& binding : observations) {
       validate_binding(binding);
@@ -33,7 +29,7 @@ public:
   Status predict(VectorIn input, MatrixIn process_covariance, TimeNs time,
     TimeNs dt, TimeNs input_dt = 0) override
   {
-    if constexpr (CollectMetrics) {++metrics_->core_predictions;}
+    if (metrics_) {++metrics_->core_predictions;}
     const auto status = prediction_input(input, process_covariance, time, dt);
     if (status != Status::ok) {
       return status;
@@ -63,7 +59,7 @@ public:
   Status correct(std::size_t observation, VectorIn measurement, MatrixIn measurement_covariance,
     VectorIn input, TimeNs time, TimeNs input_dt = 0) override
   {
-    if constexpr (CollectMetrics) {++metrics_->core_corrections;}
+    if (metrics_) {++metrics_->core_corrections;}
     if (observation >= corrections_.size()) {
       return Status::invalid_input;
     }
@@ -73,9 +69,7 @@ public:
     if (status != Status::ok) {
       return status;
     }
-    if constexpr (CollectMetrics) {
-      if (time < time_) {++metrics_->late_measurements;}
-    }
+    if (metrics_ && time < time_) {++metrics_->late_measurements;}
     if (work.projection.empty()) {
       if (!evaluate([&] {
           return work.binding.model->observe(state_, input, time_, input_dt, work.predicted) &&
@@ -85,7 +79,7 @@ public:
       product(work.pht, covariance_, work.h.transpose());
       product(work.s, work.h, work.pht);
     } else {
-      if constexpr (CollectMetrics) {++metrics_->projected_corrections;}
+      if (metrics_) {++metrics_->projected_corrections;}
       for (Eigen::Index row = 0; row < work.space.size(); ++row) {
         const auto index = work.projection[static_cast<std::size_t>(row)];
         work.predicted(row) = state_(index);
@@ -112,7 +106,7 @@ public:
     if (!work.weighted.allFinite() || !std::isfinite(squared_distance) || squared_distance < 0.0) {
       return Status::numerical_failure;
     }
-    if (!gate(squared_distance, work.binding.mahalanobis_threshold)) {
+    if (!gate(squared_distance, work.binding.gating_threshold())) {
       return Status::gated;
     }
     solve_transposed(work.ldlt, work.pht, work.gain_transpose, work.weighted);
@@ -196,7 +190,5 @@ private:
   Vector delta_;
   std::vector<Correction> corrections_;
 };
-using Ekf = EkfImplementation<false>;
-using ProfiledEkf = EkfImplementation<true>;
 
 }  // namespace rpp_localization::estimation

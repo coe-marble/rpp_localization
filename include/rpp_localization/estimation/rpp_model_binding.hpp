@@ -446,6 +446,6 @@ private:
 public:
   Matrix covariance;
   Vector measurement;
-  std::unique_ptr<CovarianceValidatorBase> validator;
+  std::unique_ptr<CovarianceValidator> validator;
 };
 }  // namespace rpp_localization::estimation::shared

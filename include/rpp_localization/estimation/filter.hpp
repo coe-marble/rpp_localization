@@ -113,10 +113,10 @@ public:
   bool initialized() const { return initialized_; }
 
 protected:
-  explicit GaussianFilter(const ProcessModel& process)
+  explicit GaussianFilter(const ProcessModel & process, ExecutionMetrics * metrics = nullptr)
   : process_(process), space_(process.state_space()), size_(space_.size()),
     input_size_(process.input_size()), state_(size_), covariance_(size_, size_),
-    next_state_(size_), next_covariance_(size_, size_)
+    next_state_(size_), next_covariance_(size_, size_), metrics_(metrics)
   {
     if (input_size_ < 0) {
       throw std::invalid_argument("Model input dimension cannot be negative");

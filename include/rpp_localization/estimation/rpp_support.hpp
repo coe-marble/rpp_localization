@@ -134,27 +134,42 @@ inline bool valid_covariance(MatrixIn value, Eigen::LDLT<Matrix>& factor)
   return factor.info() == Eigen::Success && factor.vectorD().allFinite() && factor.vectorD().minCoeff() >= 0.0;
 }
 
+inline Matrix parse_covariance_parameter(
+  const std::vector<double> & values, std::size_t width, double default_diagonal)
+{
+  Matrix matrix = Matrix::Zero(width, width);
+  if (values.empty()) {
+    matrix.diagonal().setConstant(default_diagonal);
+  } else if (values.size() == width) {
+    for (std::size_t index = 0; index < width; ++index) {
+      matrix(index, index) = values[index];
+    }
+  } else if (values.size() == width * width) {
+    for (std::size_t row = 0; row < width; ++row) {
+      for (std::size_t column = 0; column < width; ++column) {
+        matrix(row, column) = values[row * width + column];
+      }
+    }
+  } else {
+    throw std::invalid_argument("Provide a diagonal or a row-major square covariance matrix");
+  }
+  Eigen::LDLT<Matrix> factor;
+  if (!valid_covariance(matrix, factor)) {
+    throw std::invalid_argument("Covariance must be finite, symmetric and positive semidefinite");
+  }
+  return matrix;
+}
+
 // Prepared boundary validation. Exact repeats reuse a successful PSD check;
 // finite diagonal covariances need no factorization. Changed correlated input
 // still undergoes the original symmetry and LDLT checks, without tolerating a
 // near match to the cache or trusting the caller's allocation/address.
-class CovarianceValidatorBase
+class CovarianceValidator
 {
 public:
-  virtual ~CovarianceValidatorBase() = default;
-  virtual bool valid(MatrixIn value) = 0;
-};
-
-template<bool CollectMetrics>
-class CovarianceValidatorImplementation final : public CovarianceValidatorBase
-{
-public:
-  explicit CovarianceValidatorImplementation(Eigen::Index size, ExecutionMetrics* metrics = nullptr)
+  explicit CovarianceValidator(Eigen::Index size, ExecutionMetrics * metrics = nullptr)
   : metrics_(metrics)
   {
-    if constexpr (CollectMetrics) {
-      if (!metrics_) {throw std::invalid_argument("Instrumented covariance validation requires a metrics sink");}
-    }
     prepare(size);
   }
   void prepare(Eigen::Index size)
@@ -164,22 +179,22 @@ public:
     cached_ = false;
   }
 
-  bool valid(MatrixIn value) override
+  bool valid(MatrixIn value)
   {
     if (value.rows() != previous_.rows() || value.cols() != previous_.cols() || value.rows() == 0) {
       return false;
     }
     if (cached_ && (value.array() == previous_.array()).all()) {
-      if constexpr (CollectMetrics) {++metrics_->covariance_cache_hits;}
+      if (metrics_) {++metrics_->covariance_cache_hits;}
       return true;
     }
     bool diagonal = false;
     if (!covariance_structure(value, diagonal)) {return false;}
     if (diagonal) {
-      if constexpr (CollectMetrics) {++metrics_->covariance_diagonal_checks;}
+      if (metrics_) {++metrics_->covariance_diagonal_checks;}
       return true;
     }
-    if constexpr (CollectMetrics) {++metrics_->covariance_factorizations;}
+    if (metrics_) {++metrics_->covariance_factorizations;}
     factor_.compute(value);
     if (factor_.info() != Eigen::Success || !factor_.vectorD().allFinite() ||
       factor_.vectorD().minCoeff() < 0.0) {return false;}
@@ -193,8 +208,6 @@ private:
   bool cached_{false};
   ExecutionMetrics* metrics_{nullptr};
 };
-using CovarianceValidator = CovarianceValidatorImplementation<false>;
-using ProfiledCovarianceValidator = CovarianceValidatorImplementation<true>;
 
 inline std::uint8_t status_code(Status status, std::uint8_t model_code)
 {

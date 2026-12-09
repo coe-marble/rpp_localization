@@ -8,6 +8,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <string>
 
 namespace rpp_localization::ros_helpers
 {
@@ -45,31 +46,6 @@ inline bool copy(const Values& source, rpp::List<double>& output)
   }
   for (std::size_t index = 0; index < source.size(); ++index) {output[index] = source[index];}
   return true;
-}
-inline void covariance_parameter(const std::vector<double>& values, std::size_t n,
-  rpp::List<double>& output, double default_diagonal)
-{
-  output.resize(n * n);
-  if (!values.empty() && values.size() != n && values.size() != n * n) {
-    throw std::invalid_argument("Covariance parameter must be a diagonal or a row-major square matrix");
-  }
-  for (std::size_t row = 0; row < n; ++row) {
-    for (std::size_t column = 0; column < n; ++column) {
-      const double value = values.empty() ? (row == column ? default_diagonal : 0.0) :
-        values.size() == n ? (row == column ? values[row] : 0.0) : values[row * n + column];
-      if (!std::isfinite(value) || (row == column && value < 0.0)) {
-        throw std::invalid_argument("Covariance parameter must be finite with a nonnegative diagonal");
-      }
-      output[row * n + column] = value;
-    }
-  }
-  // Startup only: reject indefinite or asymmetric noise before execution.
-  estimation::Matrix matrix(n, n);
-  estimation::shared::read_matrix(output, matrix);
-  Eigen::LDLT<estimation::Matrix> factor;
-  if (!estimation::shared::valid_covariance(matrix, factor)) {
-    throw std::invalid_argument("Covariance parameter must be symmetric and positive semidefinite");
-  }
 }
 template<class Value>
 Value parameter(rclcpp::Node& node, const std::string& name, const Value& value)

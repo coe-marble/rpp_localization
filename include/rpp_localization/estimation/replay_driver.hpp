@@ -21,11 +21,7 @@ public:
     const auto& child = context.get_subcomponent_context(
       "estimator", GenericLocalizationScript::estimator_name(context, estimator_name));
     auto instance = child.get_instance<rpp_interfaces::Estimator>();
-    if (auto* shared = dynamic_cast<SharedEstimatorBase<false>*>(instance.get())) {
-      bind(*shared, std::move(instance), child, runtime, data, enabled, queue_capacity,
-        linked_plugin_hint); return;
-    }
-    if (auto* shared = dynamic_cast<SharedEstimatorBase<true>*>(instance.get())) {
+    if (auto * shared = dynamic_cast<SharedEstimatorBase *>(instance.get())) {
       bind(*shared, std::move(instance), child, runtime, data, enabled, queue_capacity,
         linked_plugin_hint); return;
     }
@@ -44,11 +40,11 @@ public:
   std::optional<ExecutionMetrics> metrics() const {return metrics_ ? metrics_() : std::nullopt;}
 
 private:
-  template<bool Profiled>
-  void bind(SharedEstimatorBase<Profiled>& estimator, std::shared_ptr<rpp_interfaces::Estimator> instance,
-    const rpp::SubcomponentContext& child, rpp::ConcurrentScriptRuntime& runtime,
-    rpp::RppDataManager& data, bool enabled, std::size_t capacity,
-    const std::string& linked_plugin_hint)
+  void bind(
+    SharedEstimatorBase & estimator, std::shared_ptr<rpp_interfaces::Estimator> instance,
+    const rpp::SubcomponentContext & child, rpp::ConcurrentScriptRuntime & runtime,
+    rpp::RppDataManager & data, bool enabled, std::size_t capacity,
+    const std::string & linked_plugin_hint)
   {
     if (enabled && estimator.replay_enabled()) {
       rpp::ComponentRequest request;

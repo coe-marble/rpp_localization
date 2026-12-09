@@ -14,8 +14,7 @@ enum class ReplayNoise {reject_split, constant_rate};
 // One prepared ring for accepted events, another for a transactional replay.
 // Checkpoints include algorithm history through GaussianFilter's virtual hooks.
 // All model calls execute inside the adapter owner's guarded Model call.
-template<bool CollectMetrics>
-class ReplayImplementation final
+class Replay final
 {
   struct Event
   {
@@ -64,7 +63,8 @@ public:
   struct EventInfo {bool prediction; TimeNs time, dt;};
   static constexpr std::size_t batch_capacity = 4096;
 
-  ReplayImplementation(GaussianFilter& filter, const std::vector<ObservationBinding>& observations,
+  Replay(
+    GaussianFilter & filter, const std::vector<ObservationBinding> & observations,
     Eigen::Index input_size, std::size_t capacity = 512,
     ReplayNoise noise = ReplayNoise::reject_split, ExecutionMetrics* metrics = nullptr)
   : core_(filter), noise_(noise), main_(filter, checked_capacity(capacity), input_size, maximum(observations)),
@@ -73,11 +73,7 @@ public:
     covering_(filter, filter.state().size(), input_size, maximum(observations)),
     prediction_(filter, filter.state().size(), input_size, maximum(observations)),
     rollback_(filter.make_checkpoint()), before_insertion_(filter.make_checkpoint()), metrics_(metrics)
-  {
-    if constexpr (CollectMetrics) {
-      if (!metrics_) {throw std::invalid_argument("Instrumented replay requires a metrics sink");}
-    }
-  }
+  {}
 
   void reset()
   {
@@ -86,7 +82,14 @@ public:
     if (!core_.save(*main_.anchor)) {throw std::logic_error("Cannot checkpoint this filter");}
   }
 
-  bool compatible(const ReplayImplementation& target) const
+  void reset(VectorIn input, TimeNs input_dt)
+  {
+    reset();
+    main_.anchor_input = input;
+    main_.anchor_input_dt = input_dt;
+  }
+
+  bool compatible(const Replay & target) const
   {
     return this != &target && typeid(core_) == typeid(target.core_) && main_.events.size() == target.main_.events.size() &&
       core_.state().size() == target.core_.state().size() && incoming_.input.size() == target.incoming_.input.size() &&
@@ -99,7 +102,7 @@ public:
   TimeNs latest_input_dt() const
   {return main_.count ? main_.at(main_.count - 1).input_dt : main_.anchor_input_dt;}
 
-  bool fork_to(ReplayImplementation& target)
+  bool fork_to(Replay & target)
   {
     if (!compatible(target) || !core_.save(*rollback_) || !target.core_.restore(*rollback_)) {return false;}
     // History changes owners; no checkpoint bank is copied on the live worker.
@@ -138,7 +141,7 @@ public:
       return status;
     }
     if (time > core_.time()) {return Status::invalid_input;}
-    if constexpr (CollectMetrics) {++metrics_->late_measurements;}
+    if (metrics_) {++metrics_->late_measurements;}
     if (time < main_.anchor->time) {return Status::stale_input;}
     return replay();
   }
@@ -164,7 +167,7 @@ public:
       } else {
         if (info.time > arrival_time) {return Status::invalid_input;}
         batch_late_[index] = info.time < arrival_time;
-        if constexpr (CollectMetrics) {if (batch_late_[index]) {++metrics_->late_measurements;}}
+        if (metrics_ && batch_late_[index]) {++metrics_->late_measurements;}
         if (info.time < oldest_time()) {count_stale_correction(); continue;}
         earliest = std::min(earliest, info.time);
       }
@@ -178,33 +181,29 @@ public:
       });
     const auto insertion = upper_bound(earliest);
     const bool rewound = earliest < original_time;
-    if constexpr (CollectMetrics) {
-      if (rewound) {
-        ++metrics_->replay_attempts;
-        metrics_->replay_states.observe(static_cast<std::uint64_t>(main_.count - insertion));
-      }
+    if (metrics_ && rewound) {
+      ++metrics_->replay_attempts;
+      metrics_->replay_states.observe(static_cast<std::uint64_t>(main_.count - insertion));
     }
     if (!core_.save(*rollback_)) {
-      if constexpr (CollectMetrics) {if (rewound) {++metrics_->replay_failures;}}
+      if (metrics_ && rewound) {++metrics_->replay_failures;}
       return Status::model_failure;
     }
     const auto fail = [&](Status status) {
-      if constexpr (CollectMetrics) {if (rewound) {++metrics_->replay_failures;}}
-      core_.restore(*rollback_); return status;
-    };
+        if (metrics_ && rewound) {++metrics_->replay_failures;}
+        core_.restore(*rollback_); return status;
+      };
     try {
       scratch_.head = scratch_.count = 0;
       const auto& checkpoint = !rewound ? *rollback_ :
         (insertion ? *main_.at(insertion - 1).checkpoint : *main_.anchor);
-      if constexpr (CollectMetrics) {
-        if (rewound) {
-          const auto tail = static_cast<std::uint64_t>(main_.count - insertion);
-          const auto span = original_time - checkpoint.time;
-          metrics_->tail_events_total += tail;
-          metrics_->tail_events_max = std::max(metrics_->tail_events_max, tail);
-          metrics_->rollback_span_ns_total += span;
-          metrics_->rollback_span_ns_max = std::max(metrics_->rollback_span_ns_max, span);
-        }
+      if (metrics_ && rewound) {
+        const auto tail = static_cast<std::uint64_t>(main_.count - insertion);
+        const auto span = original_time - checkpoint.time;
+        metrics_->tail_events_total += tail;
+        metrics_->tail_events_max = std::max(metrics_->tail_events_max, tail);
+        metrics_->rollback_span_ns_total += span;
+        metrics_->rollback_span_ns_max = std::max(metrics_->rollback_span_ns_max, span);
       }
       if (!checkpoint.copy_to(*scratch_.anchor) || !core_.restore(checkpoint)) {return fail(Status::model_failure);}
       scratch_.anchor_input = insertion ? main_.at(insertion - 1).input : main_.anchor_input;
@@ -278,7 +277,7 @@ public:
       }
       if (!kept_new_event) {return fail(Status::gated);}
       commit_tail(insertion);
-      if constexpr (CollectMetrics) {if (rewound) {++metrics_->replay_successes;}}
+      if (metrics_ && rewound) {++metrics_->replay_successes;}
       return Status::ok;
     } catch (...) {return fail(Status::model_failure);}
   }
@@ -295,7 +294,7 @@ private:
     return first;
   }
   void count_stale_correction()
-  {if constexpr (CollectMetrics) {++metrics_->replay_stale_corrections;}}
+  {if (metrics_) {++metrics_->replay_stale_corrections;}}
   void append_checkpoint(Bank& bank, const Event& event)
   {
     auto& output = bank.next(); copy_event(event, output);
@@ -356,10 +355,9 @@ private:
   }
   Status apply(const Event& event, bool replayed = false)
   {
-    if constexpr (CollectMetrics) {
-      if (replayed) {
-        if (event.prediction) {++metrics_->replayed_predictions;}
-        else {++metrics_->replayed_corrections;}
+    if (metrics_ && replayed) {
+      if (event.prediction) {++metrics_->replayed_predictions;} else {
+        ++metrics_->replayed_corrections;
       }
     }
     return event.prediction ? core_.predict(event.input, event.q, event.time, event.dt, event.input_dt) :
@@ -391,23 +389,23 @@ private:
       if (main_.at(middle).time <= incoming_.time) {insertion = middle + 1;}
       else {end = middle;}
     }
-    if constexpr (CollectMetrics) {
+    if (metrics_) {
       ++metrics_->replay_attempts;
       metrics_->replay_states.observe(static_cast<std::uint64_t>(main_.count - insertion));
     }
     if (!core_.save(*rollback_)) {
-      if constexpr (CollectMetrics) {++metrics_->replay_failures;}
+      if (metrics_) {++metrics_->replay_failures;}
       return Status::model_failure;
     }
     const auto fail = [&](Status status) {
-      if constexpr (CollectMetrics) {++metrics_->replay_failures;}
-      core_.restore(*rollback_); return status;
-    };
+        if (metrics_) {++metrics_->replay_failures;}
+        core_.restore(*rollback_); return status;
+      };
     try {
       scratch_.head = scratch_.count = 0;
       // Retained events are chronological, including equal-time corrections.
       const auto& checkpoint = insertion ? *main_.at(insertion - 1).checkpoint : *main_.anchor;
-      if constexpr (CollectMetrics) {
+      if (metrics_) {
         const auto tail = static_cast<std::uint64_t>(main_.count - insertion);
         const auto span = rollback_->time - checkpoint.time;
         metrics_->tail_events_total += tail;
@@ -455,7 +453,7 @@ private:
       // The unaffected prefix stays in place. Commit only the successfully
       // replayed tail; prepared checkpoint copies cannot allocate or change type.
       commit_tail(insertion);
-      if constexpr (CollectMetrics) {++metrics_->replay_successes;}
+      if (metrics_) {++metrics_->replay_successes;}
       return result;
     } catch (...) {return fail(Status::model_failure);}
   }
@@ -469,6 +467,4 @@ private:
   std::array<bool, batch_capacity> batch_late_{};
   ExecutionMetrics* metrics_{nullptr};
 };
-using Replay = ReplayImplementation<false>;
-using ProfiledReplay = ReplayImplementation<true>;
 }  // namespace rpp_localization::estimation

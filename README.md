@@ -68,6 +68,7 @@ prediction internally. The generic adapter exposes:
 | `~/input` | `EstimatorInput`: latest prepared input and its acquisition/slew times |
 | `~/estimate` | `EstimatorEstimate`: state and row-major tangent covariance in declared estimator order |
 | `~/state` | Resource-grouped `NumericSample` stream with advertised field order. Enabled by default; set `publish_numeric_state=false` to omit the topic and its layout entries. |
+| `<runtime-prefix>/runtime_metrics` | Retained timing `NumericSample` stream, enabled by `benchmark.enabled` |
 | `~/status` | `EstimatorStatus` |
 | `~/reset` | `ResetEstimate`, full posterior reset while the worker is paused |
 | `~/enable` | `std_srvs/SetBool`, execution and estimator lifecycle |
@@ -96,7 +97,8 @@ layout revision on ingress. Invalid shapes are rejected. Future measurements
 keep their original timestamps and wait in the bounded ingress queue until the
 regular node update reaches that time. Prediction and input timestamps must not
 be in the future.
-`process_noise_density` is multiplied by elapsed seconds for automatic prediction.
+Each estimator's RPP `process_noise_density` is multiplied by elapsed seconds
+for automatic prediction.
 
 Navigation interface
 --------------------
@@ -127,12 +129,13 @@ Localization matches each source's advertised fields, units, coordinate kinds,
 and frames to compatible estimator ports, then prepares value and
 tangent-covariance routes.
 
-Configure topics with `measurement_sources.<sensor>.topic`; an empty topic
-creates no sensor subscription. Each sensor also has `axes` (fifteen flags) and
-`queue_size` settings. The coordinate order is x/y/z, roll/pitch/yaw, linear
-velocity x/y/z, angular velocity x/y/z, and acceleration x/y/z. Shared source
-resource/world/body metadata lives under `measurement_sources`. These fields
-must match the model and estimator observations in the RPP workspace.
+The ROS node can override a subscription's topic and queue size through
+`measurement_sources.<sensor>.topic` and `measurement_sources.<sensor>.queue_size`.
+An empty topic disables the subscription. Set the axes, frames, resource, and
+decoding options in the measurement source's RPP component configuration. The
+fifteen axes are position x/y/z, roll/pitch/yaw, linear velocity x/y/z, angular
+velocity x/y/z, and linear acceleration x/y/z. Source layouts must match the
+model and estimator observations.
 
 Odometry pose/twist and IMU orientation/angular-velocity/acceleration are separate
 logical source components. Channels with the same decoding configuration share
@@ -211,6 +214,28 @@ their predicted observation covariance. `legacy_ukf_correction=false`
 selects the innovation-covariance policy. Filter settings, measurement layouts,
 gating thresholds, and model control layout belong to RPP component parameters.
 
+EKF and UKF accept live changes to `mahalanobis_thresholds`. Provide one finite,
+nonnegative threshold per measurement port, or an empty list to disable gating.
+The slot manager logs accepted values. A gate change keeps the current posterior,
+cancels any pending replay, and starts a fresh history at the current estimate.
+
+Set `process_noise_density` and `initial_covariance` in each estimator's RPP
+`params/parameters.py`. Each accepts a diagonal or a row-major square matrix
+in that estimator's state tangent order. An empty value selects a zero noise
+density or a `1e-9` initial diagonal, respectively. The script combines
+independent estimator matrices as diagonal blocks. Explicit prediction
+requests still supply Q for that prediction, and a reset request can supply
+its own initial covariance.
+
+Set `measurement_covariance_override` in a ROS measurement source's RPP
+parameters to replace the sensor covariance for decoded observations. It
+accepts a diagonal or row-major matrix in the source's emitted tangent order.
+An empty value uses the sensor covariance, or the source's configured
+`covariance` for message types without covariance. Synthetic planar
+constraints retain their existing variance. These matrix settings are
+read-only at runtime. The filter maintains the posterior covariance P, and
+the configured model supplies the linearizations used by the EKF.
+
 Build and run with colcon
 -------------------------
 
@@ -237,8 +262,8 @@ Select a configured estimator or navigation variant with:
 
 ```sh
 ros2 launch rpp_localization localization.launch.py configuration:=ukf
-ros2 launch rpp_localization localization.launch.py configuration:=ekf_2d two_d_mode:=true
-ros2 launch rpp_localization localization.launch.py configuration:=ekf_control use_control:=true
+ros2 launch rpp_localization localization.launch.py configuration:=ekf_2d
+ros2 launch rpp_localization localization.launch.py configuration:=ekf_control
 ```
 
 Launch arguments also accept `params_file` and `rpp_workspace`. Start from
@@ -248,8 +273,19 @@ adapter. `ekf_node`, `ukf_node`, `ekf.launch.py`, and `ukf.launch.py`
 select the corresponding navigation configuration. Startup
 `activate_on_start` defaults to true.
 
-The library registers `NavigationModel`, `Ekf`, `Ukf`, `ProfiledEkf`, and
-`ProfiledUkf`. Its plugin contracts come from `rpp_interfaces`; it declares no
+Set `initial_state`, `initial_covariance`, and `process_noise_density` in
+each estimator's RPP component configuration. Set measurement covariance in
+the measurement source component configuration. ROS parameters
+`initialize_from_measurement`, `predict_to_current_time`, `sensor_timeout`,
+and `input_timeout_sec` configure node initialization and prediction timing.
+The ROS `navigation.*` parameters configure the resource, planar mode,
+control and process-noise policies, timeout, gains, and limits. The navigation
+launch files default to planar mode for `ekf_2d` and `ukf_2d`, and enable the
+control input for `ekf_control` and `ukf_control`. The `two_d_mode` and
+`use_control` launch arguments can override these defaults.
+
+The library registers `NavigationModel`, `Ekf`, and `Ukf`. Its plugin
+contracts come from `rpp_interfaces`; it declares no
 local plugin types. Numerical consumers link `rpp_localization::numerics`
 without the ROS library.
 
@@ -266,9 +302,19 @@ those targets.
 `RPP_LOCALIZATION_ENABLE_ROSBAG_INTEGRATION_TESTS` adds a generic-node navigation
 bag test. `RPP_LOCALIZATION_ENABLE_BAG_BENCHMARKS` compares the generic stack
 with robot_localization on the six EKF/UKF bag cases.
-`RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS` enables the optional timing and
-worker allocation measurements and the instrumented replay-counter tests.
-CI enables this flag alongside the plugin and navigation bag tests.
+Set the startup ROS parameter `benchmark.enabled` to `true` for timing and
+numerical counters. The default is `false`. This setting also configures the
+registered EKF and UKF components used by the ROS script.
+
+With benchmarking enabled, open `runtime_metrics` under **Outputs** in
+Vizanti's Layout Inspector. The retained stream publishes about once a second
+with wall and thread CPU timing for estimation, prediction, correction, and
+executor replay, plus queue wait and batch budget counters. Timing values use
+milliseconds. Replay on the numerical worker is included in worker processing
+timings. Use `~/benchmark_stats` for the detailed JSON snapshot, numerical
+counters, and optional allocation data.
+`RPP_LOCALIZATION_ENABLE_BENCHMARK_METRICS` builds the optional Linux worker
+allocation tracker used by bag benchmarks.
 
 See [bag benchmark instructions](test/robot_localization_parity/README.md)
 for commands, replay settings, CPU/memory columns, and saved trajectory reports.
