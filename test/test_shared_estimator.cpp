@@ -23,6 +23,89 @@ namespace
 namespace c = rpp_interfaces::contract;
 constexpr const char* ekf_id = "33333333-3333-4333-8333-333333333333";
 
+// Quaternion attitude and a 3D position; derivatives hold distinct values.
+class QuaternionTestModel final : public rpp_interfaces::Model
+{
+  using Pool = rpp_localization::estimation::shared::OutputPool;
+  using Result = std::tuple<rpp::ListConst<double>, std::uint8_t>;
+  using Derivatives = std::tuple<rpp::ListConst<double>, rpp::ListConst<double>, std::uint8_t>;
+public:
+  QuaternionTestModel()
+  {
+    layout_ = rpp_interfaces::FieldLayout(std::vector<rpp_interfaces::Field>{
+        {"body.attitude", c::COORDINATE_QUATERNION, c::QUANTITY_ORIENTATION, 4, "map", "body", "body"},
+        {"body.position", c::COORDINATE_EUCLIDEAN, c::QUANTITY_LINEAR_POSITION, 3, "map", "body", "body"}});
+    values_.prepare(7); derivatives_.prepare(36, 0);
+  }
+  rpp_schema::rpp_interfaces::ModelDesc::Const getDesc() override
+  {
+    rpp_schema::rpp_interfaces::ModelDesc result;
+    auto state = result.state(); layout_.write(state);
+    auto prediction = result.prediction(); layout_.write(prediction);
+    auto observation = result.observations(); layout_.write(observation);
+    result.features() = c::MODEL_PREDICT | c::MODEL_LINEARIZE | c::MODEL_OBSERVE | c::MODEL_OBSERVATION_JACOBIAN;
+    return rpp_schema::rpp_interfaces::ModelDesc::Const(std::move(result));
+  }
+  Result predict(rpp::ListConst<double> state, rpp::ListConst<double>, uint64_t, uint64_t, uint64_t) override
+  {return copy(state);}
+  Derivatives linearize(rpp::ListConst<double>, rpp::ListConst<double>, uint64_t, uint64_t, uint64_t) override
+  {return derivatives(0.0);}
+  Result retract(rpp::ListConst<double>, rpp::ListConst<double>) override {return unsupported();}
+  Result difference(rpp::ListConst<double>, rpp::ListConst<double>) override {return unsupported();}
+  Result observe(rpp::ListConst<double> state, rpp::ListConst<double>, uint64_t, uint64_t) override
+  {return copy(state);}
+  Derivatives observationJacobian(rpp::ListConst<double>, rpp::ListConst<double>, uint64_t, uint64_t) override
+  {return derivatives(100.0);}
+  Result inverseDynamics(rpp::ListConst<double>, rpp::ListConst<double>) override {return unsupported();}
+  Result observationDifference(rpp::ListConst<double>, rpp::ListConst<double>) override {return unsupported();}
+
+private:
+  Result copy(rpp::ListConst<double> state)
+  {
+    const auto slot = values_.acquire();
+    for (std::size_t index = 0; index < 7; ++index) {values_.first(slot)[index] = state[index];}
+    return {values_.first_view(slot), c::CODE_OK};
+  }
+  Derivatives derivatives(double base)
+  {
+    const auto slot = derivatives_.acquire();
+    for (std::size_t index = 0; index < 36; ++index) {derivatives_.first(slot)[index] = base + index;}
+    return {derivatives_.first_view(slot), derivatives_.second_view(slot), c::CODE_OK};
+  }
+  Result unsupported() {return {values_.empty(), c::CODE_UNSUPPORTED};}
+  rpp_interfaces::FieldLayout layout_;
+  Pool values_, derivatives_;
+};
+
+TEST(SharedModel, QuaternionStateUsesTangentRowsAndColumns)
+{
+  namespace e = rpp_localization::estimation;
+  QuaternionTestModel model;
+  e::shared::ModelBinding binding(model.getDesc().as_struct());
+  ASSERT_EQ(binding.state_space().size(), 7);
+  ASSERT_EQ(binding.state_space().tangent_size(), 6);
+  e::Vector state(7);
+  state << 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 3.0;
+  const e::Vector input;
+  const e::shared::ModelBinding::Call call(binding, model);
+  e::Vector next(7);
+  ASSERT_TRUE(binding.predict(state, input, 0, 1, 0, next));
+  EXPECT_EQ(next, state);
+  e::Matrix a(6, 6);
+  ASSERT_TRUE(binding.linearize(state, input, 0, 1, 0, a));
+  e::Matrix h(3, 6);
+  ASSERT_TRUE(binding.observation_jacobian(state, input, 0, 0, {3, 4, 5}, h));
+  for (Eigen::Index row = 0; row < 6; ++row) {
+    for (Eigen::Index column = 0; column < 6; ++column) {
+      EXPECT_EQ(a(row, column), static_cast<double>(row * 6 + column));
+      if (row >= 3) {EXPECT_EQ(h(row - 3, column), 100.0 + static_cast<double>(row * 6 + column));}
+    }
+  }
+  e::Vector position(3);
+  ASSERT_TRUE(binding.observe(state, input, 0, 0, {4, 5, 6}, position));
+  EXPECT_EQ(position, state.tail<3>());
+}
+
 TEST(SharedEstimator, CovarianceCacheRevalidatesChangedCorrelationsAndInvalidValues)
 {
   namespace s = rpp_localization::estimation::shared;

@@ -58,20 +58,37 @@ private:
 
 inline VectorSpace vector_space(const rpp_interfaces::FieldLayout& layout)
 {
-  std::vector<Eigen::Index> angles;
+  std::vector<Eigen::Index> angles, quaternions;
   for (std::size_t field = 0; field < layout.fields().size(); ++field) {
     const auto kind = layout.fields()[field].kind;
+    const auto range = layout.ranges()[field];
     if (kind == codes::COORDINATE_QUATERNION) {
-      throw std::invalid_argument("This estimator supports Euclidean and scalar-angle coordinates");
+      for (std::size_t offset = 0; offset < range.size; offset += 4) {
+        quaternions.push_back(static_cast<Eigen::Index>(range.offset + offset));
+      }
     }
     if (kind == codes::COORDINATE_CONTINUOUS_ANGLE) {
-      const auto range = layout.ranges()[field];
       for (std::size_t axis = 0; axis < range.size; ++axis) {
         angles.push_back(static_cast<Eigen::Index>(range.offset + axis));
       }
     }
   }
-  return VectorSpace(static_cast<Eigen::Index>(layout.size()), std::move(angles));
+  return VectorSpace(static_cast<Eigen::Index>(layout.size()), std::move(angles), std::move(quaternions));
+}
+
+// Like field_route, but over tangent coordinates.
+inline std::vector<std::size_t> tangent_route(
+  const rpp_interfaces::FieldLayout& source, const rpp_interfaces::FieldLayout& destination)
+{
+  std::vector<std::size_t> route;
+  route.reserve(destination.tangent_size());
+  for (const auto& field : destination.fields()) {
+    const auto found = rpp_interfaces::find_field(source, field.name);
+    if (!found) {throw std::invalid_argument("Missing field: " + field.name);}
+    const auto range = source.ranges()[*found];
+    for (std::size_t axis = 0; axis < range.tangent_size; ++axis) {route.push_back(range.tangent_offset + axis);}
+  }
+  return route;
 }
 
 inline bool read(rpp::ListConst<double> values, VectorOut output)

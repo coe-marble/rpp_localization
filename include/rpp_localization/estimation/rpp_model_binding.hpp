@@ -36,7 +36,8 @@ public:
   : state_layout(description.state.fields), input_layout(description.inputs.fields),
     prediction_layout(description.prediction.fields), observation_layout(description.observations.fields),
     features(description.features), space_(vector_space(state_layout)),
-    prediction_route_(rpp_interfaces::field_route(state_layout, prediction_layout))
+    prediction_route_(rpp_interfaces::field_route(state_layout, prediction_layout)),
+    prediction_tangent_(tangent_route(state_layout, prediction_layout))
   {
     if (prediction_layout.size() == 0 || !(features & codes::MODEL_PREDICT)) {
       throw std::invalid_argument("Estimator model must predict a nonempty subset of its state");
@@ -73,13 +74,15 @@ public:
   {
     if (!pack(state, input)) {return false;}
     auto [values, b, status] = backend_->linearize(state_packet_, input_packet_, time, dt, input_dt);
-    if (!result(status, values, prediction_layout.size() * state_layout.size()) ||
-      !result(codes::CODE_OK, b, prediction_layout.size() * input_layout.size())) {return false;}
+    // A is [prediction tangent x state tangent].
+    const auto columns = state_layout.tangent_size();
+    if (!result(status, values, prediction_layout.tangent_size() * columns) ||
+      !result(codes::CODE_OK, b, prediction_layout.tangent_size() * input_layout.size())) {return false;}
     a.setIdentity();
-    for (std::size_t row = 0; row < prediction_route_.size(); ++row) {
-      for (std::size_t column = 0; column < state_layout.size(); ++column) {
-        a(static_cast<Eigen::Index>(prediction_route_[row]), static_cast<Eigen::Index>(column)) =
-          values[row * state_layout.size() + column];
+    for (std::size_t row = 0; row < prediction_tangent_.size(); ++row) {
+      for (std::size_t column = 0; column < columns; ++column) {
+        a(static_cast<Eigen::Index>(prediction_tangent_[row]), static_cast<Eigen::Index>(column)) =
+          values[row * columns + column];
       }
     }
     return true;
@@ -97,17 +100,19 @@ public:
     return true;
   }
 
+  // Rows select observation tangent coordinates.
   bool observation_jacobian(VectorIn state, VectorIn input, TimeNs time, TimeNs input_dt,
-    const std::vector<std::size_t>& route, MatrixOut h) const
+    const std::vector<std::size_t>& rows, MatrixOut h) const
   {
     if (!pack(state, input)) {return false;}
     auto [full, b, status] = backend_->observationJacobian(state_packet_, input_packet_, time, input_dt);
-    if (!result(status, full, observation_layout.size() * state_layout.size()) ||
-      !result(codes::CODE_OK, b, observation_layout.size() * input_layout.size())) {return false;}
-    for (std::size_t row = 0; row < route.size(); ++row) {
-      for (std::size_t column = 0; column < state_layout.size(); ++column) {
+    const auto columns = state_layout.tangent_size();
+    if (!result(status, full, observation_layout.tangent_size() * columns) ||
+      !result(codes::CODE_OK, b, observation_layout.tangent_size() * input_layout.size())) {return false;}
+    for (std::size_t row = 0; row < rows.size(); ++row) {
+      for (std::size_t column = 0; column < columns; ++column) {
         h(static_cast<Eigen::Index>(row), static_cast<Eigen::Index>(column)) =
-          full[route[row] * state_layout.size() + column];
+          full[rows[row] * columns + column];
       }
     }
     return true;
@@ -137,7 +142,7 @@ private:
   }
 
   VectorSpace space_;
-  std::vector<std::size_t> prediction_route_;
+  std::vector<std::size_t> prediction_route_, prediction_tangent_;
   std::vector<Eigen::Index> observation_projection_;
   mutable rpp::List<double> state_packet_, input_packet_;
   rpp_interfaces::Model* backend_{nullptr};
@@ -190,12 +195,19 @@ public:
       stage.observation = rpp_interfaces::field_route(observation_layout, stage.binding->observation_layout);
       stage.observation_rows.resize(stage.observation.size());
       std::iota(stage.observation_rows.begin(), stage.observation_rows.end(), std::size_t{0});
+      stage.state_tangent = tangent_route(state_layout, stage.binding->state_layout);
+      stage.prediction_tangent = tangent_route(state_layout, stage.binding->prediction_layout);
+      stage.local_prediction_tangent = tangent_route(
+        stage.binding->state_layout, stage.binding->prediction_layout);
+      stage.observation_tangent = tangent_route(observation_layout, stage.binding->observation_layout);
+      stage.observation_tangent_rows.resize(stage.observation_tangent.size());
+      std::iota(stage.observation_tangent_rows.begin(), stage.observation_tangent_rows.end(), std::size_t{0});
       stage.local_state.resize(stage.state.size());
       stage.local_input.resize(stage.input.size());
       stage.next.resize(stage.state.size());
       stage.observed.resize(stage.observation.size());
-      stage.a.resize(stage.state.size(), stage.state.size());
-      stage.h.resize(stage.observation.size(), stage.state.size());
+      stage.a.resize(stage.state_tangent.size(), stage.state_tangent.size());
+      stage.h.resize(stage.observation_tangent.size(), stage.state_tangent.size());
       const auto & projection = stage.binding->observation_projection();
       if (projection.size() != stage.observation.size()) {
         direct_observations = false;
@@ -270,11 +282,11 @@ public:
           return stage.binding->linearize(stage.local_state, stage.local_input, time, dt,
                    input_dt, stage.a);
         })) {return false;}
-      for (std::size_t row = 0; row < stage.prediction.size(); ++row) {
-        const auto destination = stage.prediction[row];
+      for (std::size_t row = 0; row < stage.prediction_tangent.size(); ++row) {
+        const auto destination = stage.prediction_tangent[row];
         a.row(destination).setZero();
-        for (std::size_t column = 0; column < stage.state.size(); ++column) {
-          a(destination, stage.state[column]) = stage.a(stage.local_prediction[row], column);
+        for (std::size_t column = 0; column < stage.state_tangent.size(); ++column) {
+          a(destination, stage.state_tangent[column]) = stage.a(stage.local_prediction_tangent[row], column);
         }
       }
     }
@@ -290,14 +302,15 @@ public:
         return stage.binding->observe(state, input, time, input_dt, route, values);
       });
     }
-    return bind_observation(state, input, route, [&](const Stage & stage, VectorIn local_state,
-        VectorIn local_input, const auto & rows) {
+    return bind_observation(state, input, route, &Stage::observation, &Stage::observation_rows,
+      [&](const Stage & stage, VectorIn local_state, VectorIn local_input, const auto & rows) {
         return stage.binding->observe(local_state, local_input, time, input_dt, rows, stage.observed);
       }, [&](const Stage & stage, std::size_t target, std::size_t row) {
         values[target] = stage.observed[row];
       });
   }
 
+  // Route selects observation tangent rows.
   bool observation_jacobian(VectorIn state, VectorIn input, TimeNs time, TimeNs input_dt,
     const std::vector<std::size_t> & route, MatrixOut h) const
   {
@@ -308,13 +321,14 @@ public:
       });
     }
     h.setZero();
-    return bind_observation(state, input, route, [&](const Stage & stage, VectorIn local_state,
-        VectorIn local_input, const auto & rows) {
+    return bind_observation(state, input, route, &Stage::observation_tangent,
+      &Stage::observation_tangent_rows,
+      [&](const Stage & stage, VectorIn local_state, VectorIn local_input, const auto & rows) {
         return stage.binding->observation_jacobian(local_state, local_input, time, input_dt,
                  rows, stage.h);
       }, [&](const Stage & stage, std::size_t target, std::size_t row) {
-        for (std::size_t column = 0; column < stage.state.size(); ++column) {
-          h(target, stage.state[column]) = stage.h(row, column);
+        for (std::size_t column = 0; column < stage.state_tangent.size(); ++column) {
+          h(target, stage.state_tangent[column]) = stage.h(row, column);
         }
       });
   }
@@ -339,6 +353,8 @@ private:
     std::string name, instance_id;
     std::unique_ptr<ModelBinding> binding;
     std::vector<std::size_t> state, input, prediction, local_prediction, observation, observation_rows;
+    std::vector<std::size_t> state_tangent, prediction_tangent, local_prediction_tangent;
+    std::vector<std::size_t> observation_tangent, observation_tangent_rows;
     mutable Vector local_state, local_input, next, observed;
     mutable Matrix a, h;
   };
@@ -382,20 +398,27 @@ private:
     return success;
   }
 
+  using StageRoute = std::vector<std::size_t> Stage::*;
+
+  // Route and stage_route use the same coordinates: stored values or tangent rows.
   template<class Evaluate, class Scatter>
   bool bind_observation(VectorIn state, VectorIn input, const std::vector<std::size_t> & route,
-    const Evaluate & evaluate, const Scatter & scatter) const
+    StageRoute stage_route, StageRoute stage_rows, const Evaluate & evaluate, const Scatter & scatter) const
   {
     for (const auto & stage : stages_) {
-      if (!observes(stage, route)) {continue;}
+      const auto & rows = stage.*stage_route;
+      const auto used = std::any_of(route.begin(), route.end(), [&](auto value) {
+          return std::find(rows.begin(), rows.end(), value) != rows.end();
+        });
+      if (!used) {continue;}
       gather(stage, state, input);
       if (!invoke(stage, [&] {
-          return evaluate(stage, stage.local_state, stage.local_input, stage.observation_rows);
+          return evaluate(stage, stage.local_state, stage.local_input, stage.*stage_rows);
         })) {return false;}
       for (std::size_t target = 0; target < route.size(); ++target) {
-        const auto row = std::find(stage.observation.begin(), stage.observation.end(), route[target]);
-        if (row != stage.observation.end()) {
-          scatter(stage, target, static_cast<std::size_t>(row - stage.observation.begin()));
+        const auto row = std::find(rows.begin(), rows.end(), route[target]);
+        if (row != rows.end()) {
+          scatter(stage, target, static_cast<std::size_t>(row - rows.begin()));
         }
       }
     }
@@ -415,9 +438,10 @@ public:
   ObservationBindingModel(const CompositeModelBinding& model, rpp_interfaces::FieldLayout layout)
   : layout(std::move(layout)), model_(model), space_(vector_space(this->layout)),
     route_(rpp_interfaces::field_route(model.observation_layout, this->layout)),
-    covariance(this->layout.size(), this->layout.size()),
+    tangent_route_(tangent_route(model.observation_layout, this->layout)),
+    covariance(this->layout.tangent_size(), this->layout.tangent_size()),
     measurement(this->layout.size()),
-    validator(std::make_unique<CovarianceValidator>(static_cast<Eigen::Index>(this->layout.size())))
+    validator(std::make_unique<CovarianceValidator>(static_cast<Eigen::Index>(this->layout.tangent_size())))
   {
     if (!model.observation_projection().empty()) {
       projection_.reserve(route_.size());
@@ -435,13 +459,13 @@ public:
   {return model_.observe(state, input, time, input_dt, route_, values);}
   bool jacobian(VectorIn state, VectorIn input, TimeNs time, TimeNs input_dt,
     MatrixOut h) const override
-  {return model_.observation_jacobian(state, input, time, input_dt, route_, h);}
+  {return model_.observation_jacobian(state, input, time, input_dt, tangent_route_, h);}
 
   rpp_interfaces::FieldLayout layout;
 private:
   const CompositeModelBinding& model_;
   VectorSpace space_;
-  std::vector<std::size_t> route_;
+  std::vector<std::size_t> route_, tangent_route_;
   std::vector<Eigen::Index> projection_;
 public:
   Matrix covariance;

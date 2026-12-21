@@ -89,12 +89,13 @@ public:
     noise_policy_ = policy == "constant_rate" ? rpp_localization::estimation::ReplayNoise::constant_rate :
       rpp_localization::estimation::ReplayNoise::reject_split;
     const auto n = binding_->state_space().size();
-    state_work_.resize(n); covariance_work_.resize(n, n);
+    const auto tangent = binding_->state_space().tangent_size();
+    state_work_.resize(n); covariance_work_.resize(tangent, tangent);
     prepare_execution();
     input_work_.resize(binding_->input_size());
     input_cache_.setZero(binding_->input_size());
     input_cached_ = input_cache_.size() == 0;
-    estimates_.prepare(static_cast<std::size_t>(n), static_cast<std::size_t>(n * n));
+    estimates_.prepare(static_cast<std::size_t>(n), static_cast<std::size_t>(tangent * tangent));
     configured_ = true;
     return {};
   }
@@ -368,7 +369,7 @@ public:
       throw std::invalid_argument("Replay requires identically configured estimator/model instances");
     }
     std::size_t maximum = static_cast<std::size_t>(input_cache_.size());
-    const auto square = static_cast<std::size_t>(core_->state().size() * core_->state().size());
+    const auto square = static_cast<std::size_t>(core_->tangent_size() * core_->tangent_size());
     std::size_t maximum_square = square;
     for (const auto& observation : observations_) {
       maximum = std::max(maximum, static_cast<std::size_t>(observation->measurement.size()));
@@ -437,13 +438,14 @@ public:
               event.square != static_cast<std::size_t>(observation.covariance.size())) {return Status::invalid_input;}
           output.observation = event.index; output.width = static_cast<Eigen::Index>(event.width);
           for (std::size_t axis = 0; axis < event.width; ++axis) {output.measurement[axis] = event.values[axis];}
-          for (Eigen::Index row = 0; row < output.width; ++row) {
-            for (Eigen::Index column = 0; column < output.width; ++column) {
-              output.r(row, column) = event.covariance[static_cast<std::size_t>(row * output.width + column)];
+          const auto tangent = observation.covariance.rows();
+          for (Eigen::Index row = 0; row < tangent; ++row) {
+            for (Eigen::Index column = 0; column < tangent; ++column) {
+              output.r(row, column) = event.covariance[static_cast<std::size_t>(row * tangent + column)];
             }
           }
           if (validate && (!observation.layout.valid_row(output.measurement.head(output.width)) ||
-              !observation.validator->valid(output.r.topLeftCorner(output.width, output.width)))) {
+              !observation.validator->valid(output.r.topLeftCorner(tangent, tangent)))) {
             return Status::invalid_input;
           }
         }
@@ -512,8 +514,8 @@ private:
     const auto make_validator = [&](Eigen::Index size) {
         return std::make_unique<s::CovarianceValidator>(size, metrics_sink());
       };
-    covariance_validator_ = make_validator(binding_->state_space().size());
-    for (auto& observation : observations_) {observation->validator = make_validator(observation->measurement.size());}
+    covariance_validator_ = make_validator(binding_->state_space().tangent_size());
+    for (auto& observation : observations_) {observation->validator = make_validator(observation->covariance.rows());}
   }
 
   void clear_prepared()
