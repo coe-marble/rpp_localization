@@ -90,6 +90,47 @@
         ]
       }
     },
+    "inekf": {
+      "Description": "Invariant EKF with the IMU as prediction input",
+      "Components": {
+        "estimator": [
+          {
+            "Id": "c1000000-0000-4000-8000-000000000001",
+            "PluginName": "rpp_localization::InEkf"
+          }
+        ],
+        "signal_source": [
+          {
+            "Id": "b1000000-0000-4000-8000-000000000001",
+            "PluginName": "rpp_ros2::RosOdometryMeasurementSource"
+          },
+          {
+            "Id": "b1000000-0000-4000-8000-000000000002",
+            "PluginName": "rpp_ros2::RosOdometryMeasurementSource"
+          },
+          {
+            "Id": "b1000000-0000-4000-8000-000000000003",
+            "PluginName": "rpp_ros2::RosPoseWithCovarianceStampedMeasurementSource"
+          },
+          {
+            "Id": "b1000000-0000-4000-8000-000000000004",
+            "PluginName": "rpp_ros2::RosTwistWithCovarianceStampedMeasurementSource"
+          },
+          {
+            "Id": "b1000000-0000-4000-8000-000000000005",
+            "PluginName": "rpp_ros2::RosImuMeasurementSource"
+          },
+          {
+            "Id": "b1000000-0000-4000-8000-000000000006",
+            "PluginName": "rpp_ros2::RosImuMeasurementSource"
+          },
+          {
+            "Id": "b1000000-0000-4000-8000-000000000007",
+            "PluginName": "rpp_ros2::RosImuMeasurementSource"
+          }
+        ]
+      }
+    },
     "ekf_2d": {
       "Description": "Planar navigation with prepared constraint/subset ports",
       "Components": {

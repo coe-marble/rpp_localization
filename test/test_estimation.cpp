@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include "rpp_localization/estimation/ekf.hpp"
+#include "rpp_localization/estimation/inekf.hpp"
 #include "rpp_localization/estimation/ukf.hpp"
 #include "rpp_localization/estimation/replay.hpp"
 #include "rpp_localization/estimation/prepared_queue.hpp"
@@ -1278,6 +1279,201 @@ TEST(TangentSpace, ReplayStoresTangentMeasurementCovariance)
   EXPECT_NEAR(filter.state().head<4>().norm(), 1.0, 1e-12);
   EXPECT_EQ(filter.time(), 20u);
   EXPECT_NE((filter.state() - after_live).norm(), 0.0);
+}
+
+
+namespace i = e::inertial;
+
+// Native counterpart of InertialModel for core tests.
+class InertialProcess final : public e::ProcessModel
+{
+public:
+  const e::VectorSpace& state_space() const override {return space_;}
+  Eigen::Index input_size() const override {return i::input_size;}
+  bool predict(e::VectorIn state, e::VectorIn input, e::TimeNs, e::TimeNs dt, e::TimeNs,
+    e::VectorOut next) const override
+  {
+    i::propagate(state, input, gravity, static_cast<double>(dt) * 1e-9, next);
+    return true;
+  }
+  bool linearize(e::VectorIn state, e::VectorIn input, e::TimeNs, e::TimeNs dt, e::TimeNs,
+    e::MatrixOut a) const override
+  {
+    const double seconds = static_cast<double>(dt) * 1e-9;
+    i::propagate(state, input, gravity, seconds, next_);
+    const auto before = i::group(state);
+    i::to_invariant(before, inverse_);
+    i::transition(before, gravity, seconds, phi_);
+    i::to_layout(i::group(next_), map_);
+    a.noalias() = map_ * phi_ * inverse_;
+    return true;
+  }
+  static constexpr double gravity = 9.81;
+private:
+  e::VectorSpace space_{i::stored_size, {}, {i::quaternion}};
+  mutable e::Vector next_{e::Vector::Zero(i::stored_size)};
+  mutable i::Square map_, inverse_, phi_;
+};
+
+// Position, roll/pitch/yaw or body velocity, as the ROS sources publish them.
+class InertialObservation final : public e::ObservationModel
+{
+public:
+  enum Kind {position, attitude, velocity};
+  explicit InertialObservation(Kind kind)
+  : kind_(kind), space_(3, kind == attitude ? std::vector<Eigen::Index>{0, 1, 2} : std::vector<Eigen::Index>{}) {}
+  Eigen::Index state_size() const override {return i::stored_size;}
+  Eigen::Index input_size() const override {return i::input_size;}
+  const e::VectorSpace& observation_space() const override {return space_;}
+  bool observe(e::VectorIn state, e::VectorIn, e::TimeNs, e::TimeNs, e::VectorOut values) const override
+  {
+    if (kind_ == position) {values = state.segment<3>(i::position);}
+    if (kind_ == velocity) {values = state.segment<3>(i::velocity);}
+    if (kind_ == attitude) {values = i::euler(i::group(state).rotation);}
+    return true;
+  }
+  bool jacobian(e::VectorIn state, e::VectorIn, e::TimeNs, e::TimeNs, e::MatrixOut h) const override
+  {
+    h.setZero();
+    if (kind_ == position) {h.block<3, 3>(0, i::tangent_position).setIdentity();}
+    if (kind_ == velocity) {h.block<3, 3>(0, i::tangent_velocity).setIdentity();}
+    if (kind_ == attitude) {h.block<3, 3>(0, i::tangent_rotation) = i::euler_rates(i::euler(i::group(state).rotation));}
+    return true;
+  }
+private:
+  Kind kind_;
+  e::VectorSpace space_;
+};
+
+e::Vector inertial_state(double roll, double pitch, double yaw)
+{
+  e::Vector state = e::Vector::Zero(i::stored_size);
+  const Eigen::Quaterniond q = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()) *
+    Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY()) * Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX());
+  state.segment<3>(i::position) << 1.0, -2.0, 0.5;
+  state(i::quaternion) = q.x(); state(i::quaternion + 1) = q.y();
+  state(i::quaternion + 2) = q.z(); state(i::quaternion + 3) = q.w();
+  state.segment<3>(i::velocity) << 1.0, 0.2, -0.1;
+  state.segment<3>(i::gyro_bias) << 0.01, -0.02, 0.005;
+  state.segment<3>(i::accel_bias) << 0.05, 0.02, -0.03;
+  return state;
+}
+
+TEST(InertialModelMath, LayoutAndInvariantMapsAreInverse)
+{
+  const auto value = i::group(inertial_state(0.2, -0.3, 1.1));
+  i::Square map, inverse;
+  i::to_layout(value, map);
+  i::to_invariant(value, inverse);
+  EXPECT_LT((map * inverse - i::Square::Identity()).norm(), 1e-12);
+}
+
+TEST(InertialModelMath, LayoutTransitionMatchesFiniteDifferences)
+{
+  InertialProcess process;
+  const e::Vector state = inertial_state(0.2, -0.3, 1.1);
+  e::Vector imu(6);
+  imu << 0.1, -0.2, 0.3, 0.4, 0.2, 9.9;
+  const auto mismatch = [&](e::TimeNs dt) {
+      e::Matrix a(i::tangent_size, i::tangent_size), numeric(i::tangent_size, i::tangent_size);
+      EXPECT_TRUE(process.linearize(state, imu, 0, dt, 0, a));
+      e::Vector next(i::stored_size), moved(i::stored_size), shifted(i::stored_size), column(i::tangent_size);
+      process.predict(state, imu, 0, dt, 0, next);
+      const auto& space = process.state_space();
+      for (Eigen::Index axis = 0; axis < i::tangent_size; ++axis) {
+        e::Vector delta = e::Vector::Zero(i::tangent_size);
+        delta(axis) = 1e-6;
+        space.retract(state, delta, moved);
+        process.predict(moved, imu, 0, dt, 0, shifted);
+        space.difference(next, shifted, column);
+        numeric.col(axis) = column / 1e-6;
+      }
+      return (a - numeric).cwiseAbs().maxCoeff();
+    };
+  // The continuous transition and the held-attitude step differ at second order in dt.
+  const double coarse = mismatch(10'000'000), fine = mismatch(1'000'000);
+  EXPECT_LT(coarse, 1e-3);
+  EXPECT_LT(fine, coarse / 50.0);
+}
+
+TEST(InertialModelMath, EulerJacobianMatchesFiniteDifferences)
+{
+  const e::Vector state = inertial_state(0.2, -0.3, 1.1);
+  const e::VectorSpace space(i::stored_size, {}, {i::quaternion});
+  const auto angles = i::euler(i::group(state).rotation);
+  const auto rates = i::euler_rates(angles);
+  e::Vector moved(i::stored_size);
+  for (Eigen::Index axis = 0; axis < 3; ++axis) {
+    e::Vector delta = e::Vector::Zero(i::tangent_size);
+    delta(i::tangent_rotation + axis) = 1e-7;
+    space.retract(state, delta, moved);
+    const Eigen::Vector3d numeric = (i::euler(i::group(moved).rotation) - angles) / 1e-7;
+    EXPECT_LT((numeric - rates.col(axis)).norm(), 1e-5);
+  }
+}
+
+TEST(InvariantEkf, RejectsStatesWithoutTheInertialLayout)
+{
+  const QuaternionProcess other;
+  EXPECT_THROW(e::InvariantEkf(other, {}, 9.81), std::invalid_argument);
+}
+
+// Circle at 1 m/s and 0.2 rad/s, started 0.3 rad off in yaw and 0.7 m off in position.
+TEST(InvariantEkf, ConvergesFromAHeadingErrorWithoutAllocating)
+{
+  InertialProcess process;
+  const InertialObservation position(InertialObservation::position), attitude(InertialObservation::attitude),
+    velocity(InertialObservation::velocity);
+  const std::vector<e::ObservationBinding> bindings{{&position, 1e9}, {&attitude, 1e9}, {&velocity, 1e9}};
+  e::InvariantEkf inekf(process, bindings, InertialProcess::gravity);
+  e::Ekf ekf(process, bindings);
+  e::Vector truth = e::Vector::Zero(i::stored_size);
+  truth(i::quaternion + 3) = 1.0;
+  truth(i::velocity) = 1.0;
+  e::Vector imu(6);
+  imu << 0.0, 0.0, 0.2, 0.0, 0.2, InertialProcess::gravity;
+  e::Vector start = truth;
+  start.head<3>() << 0.5, -0.5, 0.0;
+  const Eigen::Quaterniond wrong(Eigen::AngleAxisd(-0.3, Eigen::Vector3d::UnitZ()));
+  start(i::quaternion + 2) = wrong.z(); start(i::quaternion + 3) = wrong.w();
+  e::Matrix p = e::Matrix::Zero(i::tangent_size, i::tangent_size);
+  p.diagonal() << 1, 1, 1, 0.01, 0.01, 0.5, 0.1, 0.1, 0.1, 1e-6, 1e-6, 1e-6, 1e-4, 1e-4, 1e-4;
+  e::Matrix q = e::Matrix::Zero(i::tangent_size, i::tangent_size);
+  q.diagonal() << 1e-6, 1e-6, 1e-6, 1e-7, 1e-7, 1e-7, 1e-5, 1e-5, 1e-5, 1e-12, 1e-12, 1e-12, 1e-10, 1e-10, 1e-10;
+  const e::Matrix r_position = 0.0025 * e::Matrix::Identity(3, 3);
+  const e::Matrix r_attitude = 1e-4 * e::Matrix::Identity(3, 3);
+  const e::Matrix r_velocity = 1e-3 * e::Matrix::Identity(3, 3);
+  const e::TimeNs dt = 10'000'000;
+  ASSERT_EQ(inekf.initialize(start, p, 0), e::Status::ok);
+  ASSERT_EQ(ekf.initialize(start, p, 0), e::Status::ok);
+  e::Vector next(i::stored_size), measured(3);
+  std::size_t total = 0;
+  for (int step = 1; step <= 2000; ++step) {
+    process.predict(truth, imu, 0, dt, 0, next);
+    truth = next;
+    const auto time = static_cast<e::TimeNs>(step) * dt;
+    for (e::GaussianFilter* filter : {static_cast<e::GaussianFilter*>(&inekf), static_cast<e::GaussianFilter*>(&ekf)}) {
+      NoAllocations guard;
+      ASSERT_EQ(filter->predict(imu, q, time, dt), e::Status::ok);
+      if (step % 10 == 0) {
+        position.observe(truth, imu, time, 0, measured);
+        ASSERT_EQ(filter->correct(0, measured, r_position, imu, time), e::Status::ok);
+        attitude.observe(truth, imu, time, 0, measured);
+        ASSERT_EQ(filter->correct(1, measured, r_attitude, imu, time), e::Status::ok);
+        velocity.observe(truth, imu, time, 0, measured);
+        ASSERT_EQ(filter->correct(2, measured, r_velocity, imu, time), e::Status::ok);
+      }
+      if (filter == &inekf) {total += allocations;}
+    }
+  }
+  EXPECT_EQ(total, 0u);
+  e::Vector error(i::tangent_size);
+  for (e::GaussianFilter* filter : {static_cast<e::GaussianFilter*>(&inekf), static_cast<e::GaussianFilter*>(&ekf)}) {
+    process.state_space().difference(truth, filter->state(), error);
+    EXPECT_LT(error.segment<3>(i::tangent_position).norm(), 0.02);
+    EXPECT_LT(error.segment<3>(i::tangent_rotation).norm(), 0.005);
+    EXPECT_LT(error.segment<3>(i::tangent_velocity).norm(), 0.01);
+  }
 }
 
 }  // namespace

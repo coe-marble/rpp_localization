@@ -288,7 +288,17 @@ launch files default to planar mode for `ekf_2d` and `ukf_2d`, and enable the
 control input for `ekf_control` and `ukf_control`. The `two_d_mode` and
 `use_control` launch arguments can override these defaults.
 
-The library registers `NavigationModel`, `Ekf`, and `Ukf`. Its plugin
+The `inekf` configuration runs `InEkf`, a right-invariant EKF, with
+`InertialModel`. Its state is position, a quaternion attitude, body velocity
+and the IMU biases. The IMU drives prediction: list its angular velocity and
+acceleration sources in `input_sources`, set `predict_on_input` to true, and
+keep gravity in the acceleration. Position, roll/pitch/yaw and body velocity
+correct it. `process_noise_density` is in the order position, body rotation,
+body velocity, gyro bias and accel bias, and `gravity` of the estimator must
+match the model.
+
+The library registers `NavigationModel`, `InertialModel`, `Ekf`, `Ukf`, and
+`InEkf`. Its plugin
 contracts come from `rpp_interfaces`; it declares no
 local plugin types. Numerical consumers link `rpp_localization::numerics`
 without the ROS library.

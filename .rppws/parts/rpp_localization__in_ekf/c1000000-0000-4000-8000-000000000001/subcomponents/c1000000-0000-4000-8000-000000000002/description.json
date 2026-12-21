@@ -1,0 +1,17 @@
+{
+  "Id": "c1000000-0000-4000-8000-000000000002",
+  "Name": "DefaultInEkfEstimatorModel",
+  "PluginType": "rpp_interfaces::Model",
+  "PluginName": "rpp_localization::InertialModel",
+  "Library": "rpp_localization",
+  "SubcomponentSpec": {},
+  "Subcomponents": {},
+  "ParentComponentInfo": {
+    "Id": "c1000000-0000-4000-8000-000000000001",
+    "PluginType": "rpp_interfaces::Estimator",
+    "PluginName": "rpp_localization::InEkf",
+    "SlotName": "model",
+    "Library": "rpp_localization",
+    "IsLinked": false
+  }
+}
