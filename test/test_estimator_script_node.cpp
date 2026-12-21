@@ -488,4 +488,47 @@ TEST_F(EstimatorNodeTest, ConfiguredSourceWorksWithoutNavigationAndSelectsItsDec
   EXPECT_EQ(estimator->count_publishers("odometry/filtered"), 0u);
   executor.remove_node(estimator); executor.remove_node(peer);
 }
+TEST_F(EstimatorNodeTest, InputSourceIsNotUsedAsAMeasurement)
+{
+  // The navigation EKF has no input, so the listed pose source is dropped.
+  rclcpp::NodeOptions options;
+  options.parameter_overrides({
+      {"rpp_workspace", pose_x_workspace()},
+      {"script_name", std::string("navigation_estimation")}, {"configuration", std::string("ekf")},
+      {"expose_navigation_topics", false}, {"predict_to_current_time", false},
+      {"input_sources", std::vector<std::string>{"Pose"}},
+      {"measurement_sources.pose.topic", std::string("input_pose")},
+      {"measurement_sources.odometry.topic", std::string("")},
+      {"measurement_sources.twist.topic", std::string("")},
+      {"measurement_sources.imu.topic", std::string("")},
+      {"publish_frequency", 100.0}});
+  auto estimator = std::make_shared<rpp_localization::EstimatorScriptNode>(options);
+  auto peer = std::make_shared<rclcpp::Node>("input_source_test_peer");
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(estimator); executor.add_node(peer);
+  std::optional<rpp_ros_interfaces::msg::EstimatorEstimate> estimate;
+  auto subscription = peer->create_subscription<rpp_ros_interfaces::msg::EstimatorEstimate>(
+    "/estimator_script/estimate", 10,
+    [&](rpp_ros_interfaces::msg::EstimatorEstimate::ConstSharedPtr message) {estimate = *message;});
+  auto publisher = peer->create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>("input_pose", 10);
+  geometry_msgs::msg::PoseWithCovarianceStamped measurement;
+  measurement.header.frame_id = "map";
+  measurement.pose.pose.position.x = 3.5;
+  measurement.pose.pose.orientation.w = 1.0;
+  measurement.pose.covariance[0] = 0.04;
+  std::size_t sent = 0;
+  const auto end = std::chrono::steady_clock::now() + 2s;
+  while (std::chrono::steady_clock::now() < end) {
+    if (publisher->get_subscription_count() && subscription->get_publisher_count()) {
+      measurement.header.stamp = peer->now();
+      publisher->publish(measurement);
+      ++sent;
+    }
+    executor.spin_some();
+    std::this_thread::sleep_for(10ms);
+  }
+  ASSERT_GT(sent, 0u);
+  EXPECT_TRUE(!estimate || estimate->state.empty());
+  executor.remove_node(estimator); executor.remove_node(peer);
+}
 }  // namespace

@@ -279,6 +279,9 @@ each estimator's RPP component configuration. Set measurement covariance in
 the measurement source component configuration. ROS parameters
 `initialize_from_measurement`, `predict_to_current_time`, `sensor_timeout`,
 and `input_timeout_sec` configure node initialization and prediction timing.
+`input_sources` lists signal source components whose samples replace the
+estimator input instead of correcting a measurement port, for example an IMU
+that drives prediction. The source must provide every input field.
 The ROS `navigation.*` parameters configure the resource, planar mode,
 control and process-noise policies, timeout, gains, and limits. The navigation
 launch files default to planar mode for `ekf_2d` and `ukf_2d`, and enable the

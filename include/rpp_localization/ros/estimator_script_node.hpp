@@ -117,6 +117,9 @@ private:
     std::string name, instance_id;
     rpp_interfaces::FieldLayout layout;
     std::vector<Target> targets;
+    bool input{false};  // Samples replace the estimator input instead of correcting.
+    std::vector<std::size_t> input_route;
+    std::uint64_t last_input{0};
   };
   struct PendingMeasurement
   {
@@ -141,6 +144,7 @@ private:
   std::uint8_t submit_pending_measurement(PendingMeasurement& sample);
   std::uint8_t submit_measurement_target(const PendingMeasurement& sample,
     const MeasurementSourceBinding::Target* target);
+  std::uint8_t submit_source_input(const PendingMeasurement& sample, MeasurementSourceBinding& binding);
   void reset_measurement_sources();
   void tick();
   void run_worker();
@@ -158,6 +162,7 @@ private:
   void publish_estimate();
   std::uint8_t begin(std::uint64_t time, std::optional<std::uint32_t> measurement = {});
   std::uint8_t predict_to(std::uint64_t time);
+  void clear_input();
   void reset(const rpp_ros_interfaces::srv::ResetEstimate::Request& request,
     rpp_ros_interfaces::srv::ResetEstimate::Response& response, bool preserve_enable = false);
   void slot_changed(const rpp_ros2::SlotOperation& operation);
@@ -179,6 +184,9 @@ private:
   rpp::List<double> input_, prediction_input_, density_, q_;
   std::vector<Port> ports_;
   std::vector<MeasurementSourceBinding> measurement_sources_;
+  std::vector<std::string> input_sources_;
+  std::vector<bool> input_seen_;
+  bool predict_on_input_{false};
   std::vector<PendingMeasurement> pending_measurements_;
   bool measurement_sources_dirty_{false};
   bool layout_dirty_{false};
