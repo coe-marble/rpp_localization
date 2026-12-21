@@ -12,6 +12,7 @@
 #include <rpp_localization/estimation/shared_estimator.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <limits>
@@ -152,6 +153,57 @@ rpp::ComponentRequest benchmark_component(const std::string & configuration)
     (ekf ? "rpp_localization__ekf" : "rpp_localization__ukf") /
     (ekf ? ekf_id : "44444444-4444-4444-8444-444444444444");
   return {source.string(), ekf ? "rpp_localization::Ekf" : "rpp_localization::Ukf"};
+}
+
+TEST(SharedEstimator, RegisteredInvariantEkfUsesTheQuaternionStateAndImuInput)
+{
+  rpp::RppDataManager manager(rpp::RPP_HOME, RPP_LOCALIZATION_SOURCE_DIR);
+  rpp::ComponentRuntimeBuilder builder(manager, rpp::ClockOptions(rpp::RPP_CLOCK_MOCK));
+  const auto source = std::filesystem::path(RPP_LOCALIZATION_SOURCE_DIR) / ".rppws/parts" /
+    "rpp_localization__in_ekf" / "c1000000-0000-4000-8000-000000000001";
+  auto runtime = builder.build_component({source.string(), "rpp_localization::InEkf"});
+  ASSERT_TRUE(runtime.configure().success);
+  const auto estimator = runtime.get_instance<rpp_interfaces::Estimator>();
+  const auto description = estimator->getDesc().as_struct();
+  const rpp_interfaces::FieldLayout state(description.state.fields);
+  ASSERT_EQ(state.size(), 16u);
+  ASSERT_EQ(state.tangent_size(), 15u);
+  ASSERT_EQ(description.inputs.fields.size(), 6u);
+  // Profile ports: pose subsets by bit mask, then linear velocity subsets; mask 7 is x/y/z.
+  ASSERT_EQ(description.measurements.size(), 70u);
+  ASSERT_EQ(rpp_interfaces::FieldLayout(description.measurements[6].fields).size(), 3u);
+  auto initial = values(16);
+  initial[6] = 1.0;
+  // Position, attitude, body velocity, gyro bias and accel bias variances.
+  auto p = covariance(15, 0.0), q = covariance(15, 1e-8);
+  const std::array<double, 5> variances{0.1, 1e-4, 1e-2, 1e-8, 1e-6};
+  for (std::size_t index = 0; index < 15; ++index) {p[index * 15 + index] = variances[index / 3];}
+  ASSERT_EQ(estimator->initialize(initial, p, 0), c::CODE_OK);
+  ASSERT_TRUE(runtime.activate().success);
+  // A level IMU at rest reads gravity, so the state stays put.
+  auto imu = values(6);
+  imu[5] = 9.80665;
+  const std::uint64_t dt = 10'000'000;
+  for (std::uint64_t step = 1; step <= 100; ++step) {
+    ASSERT_EQ(estimator->predict(imu, q, step * dt, dt, dt), c::CODE_OK);
+  }
+  auto position = values(3);
+  position[0] = 0.1;
+  ASSERT_EQ(estimator->correct(6, position, covariance(3, 0.01), 100 * dt), c::CODE_OK);
+  const auto [estimate, estimate_covariance, time, status] = estimator->estimate();
+  ASSERT_EQ(status, c::CODE_OK);
+  EXPECT_EQ(time, 100 * dt);
+  ASSERT_EQ(estimate.size(), 16u);
+  ASSERT_EQ(estimate_covariance.size(), 225u);
+  EXPECT_GT(estimate[0], 0.05);
+  EXPECT_LT(estimate[0], 0.1);
+  EXPECT_NEAR(std::abs(estimate[1]) + std::abs(estimate[2]), 0.0, 1e-3);
+  EXPECT_NEAR(estimate[6], 1.0, 1e-4);
+  const double norm = std::sqrt(estimate[3] * estimate[3] + estimate[4] * estimate[4] +
+    estimate[5] * estimate[5] + estimate[6] * estimate[6]);
+  EXPECT_NEAR(norm, 1.0, 1e-12);
+  ASSERT_TRUE(runtime.deactivate().success);
+  ASSERT_TRUE(runtime.cleanup().success);
 }
 
 TEST(SharedEstimatorBenchmark, RegisteredEstimatorsUseTheRuntimeMetricsFlag)

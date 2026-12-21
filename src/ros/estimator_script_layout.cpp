@@ -120,6 +120,16 @@ void EstimatorScriptNode::publish_layout() try
     }
     for (const auto & binding : measurement_sources_) {
       const auto source = rpp_ros2::layout_component_id("signal_source", binding.name);
+      if (binding.input) {
+        for (const auto & [owner, fields] : inputs) {
+          // A source that feeds part of the input is bound without a field route.
+          if (fields.size()) {
+            graph.bind(Writer::id(source, "sample"), Writer::id(owner, "input"), {},
+              rpp_interfaces::validate_required_fields(binding.layout, fields) ?
+              rpp_interfaces::field_route(binding.layout, fields) : std::vector<std::size_t>{});
+          }
+        }
+      }
       for (const auto & target : binding.targets) {
         const auto [name, port] = estimator_measurement_port(target.port);
         const auto estimator = rpp_ros2::layout_component_id("estimator", name);

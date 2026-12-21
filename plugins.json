@@ -9,6 +9,12 @@
     },
     {
       "Type": "file",
+      "Path": "plugins/models/inertial_model.hpp",
+      "Name": "InertialModel",
+      "PluginType": "rpp_interfaces::Model"
+    },
+    {
+      "Type": "file",
       "Path": "plugins/filters/ekf_estimator.hpp",
       "Name": "Ekf",
       "PluginType": "rpp_interfaces::Estimator"
@@ -17,6 +23,12 @@
       "Type": "file",
       "Path": "plugins/filters/ukf_estimator.hpp",
       "Name": "Ukf",
+      "PluginType": "rpp_interfaces::Estimator"
+    },
+    {
+      "Type": "file",
+      "Path": "plugins/filters/inekf_estimator.hpp",
+      "Name": "InEkf",
       "PluginType": "rpp_interfaces::Estimator"
     }
   ],
