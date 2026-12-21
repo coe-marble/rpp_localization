@@ -38,7 +38,7 @@ class Replay final
     {
       events.reserve(capacity);
       for (std::size_t index = 0; index < capacity; ++index) {
-        events.emplace_back(filter, filter.state().size(), inputs, maximum);
+        events.emplace_back(filter, filter.tangent_size(), inputs, maximum);
       }
     }
     Event& at(std::size_t offset) {return events[(head + offset) % events.size()];}
@@ -69,11 +69,15 @@ public:
     ReplayNoise noise = ReplayNoise::reject_split, ExecutionMetrics* metrics = nullptr)
   : core_(filter), noise_(noise), main_(filter, checked_capacity(capacity), input_size, maximum(observations)),
     scratch_(filter, checked_capacity(capacity) + 2, input_size, maximum(observations)),
-    incoming_(filter, filter.state().size(), input_size, maximum(observations)),
-    covering_(filter, filter.state().size(), input_size, maximum(observations)),
-    prediction_(filter, filter.state().size(), input_size, maximum(observations)),
+    incoming_(filter, filter.tangent_size(), input_size, maximum(observations)),
+    covering_(filter, filter.tangent_size(), input_size, maximum(observations)),
+    prediction_(filter, filter.tangent_size(), input_size, maximum(observations)),
     rollback_(filter.make_checkpoint()), before_insertion_(filter.make_checkpoint()), metrics_(metrics)
-  {}
+  {
+    for (const auto& binding : observations) {
+      covariance_widths_.push_back(binding.model->observation_space().tangent_size());
+    }
+  }
 
   void reset()
   {
@@ -129,12 +133,13 @@ public:
   Status correct(std::size_t observation, VectorIn measurement, MatrixIn r,
     VectorIn input, TimeNs time, TimeNs input_dt)
   {
-    if (measurement.size() > incoming_.measurement.size() || r.rows() != measurement.size() ||
-      r.cols() != measurement.size() || input.size() != incoming_.input.size()) {return Status::invalid_input;}
+    if (observation >= covariance_widths_.size() || measurement.size() > incoming_.measurement.size() ||
+      r.rows() != covariance_widths_[observation] || r.cols() != r.rows() ||
+      input.size() != incoming_.input.size()) {return Status::invalid_input;}
     incoming_.prediction = false; incoming_.time = time; incoming_.observation = observation;
     incoming_.width = measurement.size(); incoming_.input_dt = input_dt; incoming_.input = input;
     incoming_.measurement.head(incoming_.width) = measurement;
-    incoming_.r.topLeftCorner(incoming_.width, incoming_.width) = r;
+    incoming_.r.topLeftCorner(r.rows(), r.rows()) = r;
     if (time == core_.time()) {
       const auto status = apply(incoming_);
       if (accepted(status)) {append(main_, incoming_);}
@@ -360,9 +365,12 @@ private:
         ++metrics_->replayed_corrections;
       }
     }
-    return event.prediction ? core_.predict(event.input, event.q, event.time, event.dt, event.input_dt) :
-      core_.correct(event.observation, event.measurement.head(event.width),
-        event.r.topLeftCorner(event.width, event.width), event.input, event.time, event.input_dt);
+    if (event.prediction) {return core_.predict(event.input, event.q, event.time, event.dt, event.input_dt);}
+    if (event.observation >= covariance_widths_.size()) {return Status::invalid_input;}
+    // Covariance uses the observation's tangent width.
+    const auto width = covariance_widths_[event.observation];
+    return core_.correct(event.observation, event.measurement.head(event.width),
+      event.r.topLeftCorner(width, width), event.input, event.time, event.input_dt);
   }
   Status predict_part(const Event& original, TimeNs end)
   {
@@ -463,6 +471,7 @@ private:
   Bank main_, scratch_;
   Event incoming_, covering_, prediction_;
   std::unique_ptr<GaussianFilter::Checkpoint> rollback_, before_insertion_;
+  std::vector<Eigen::Index> covariance_widths_;
   std::array<std::size_t, batch_capacity> batch_order_{};
   std::array<bool, batch_capacity> batch_late_{};
   ExecutionMetrics* metrics_{nullptr};

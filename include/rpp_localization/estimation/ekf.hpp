@@ -16,13 +16,14 @@ public:
   Ekf(
     const ProcessModel & process, const std::vector<ObservationBinding> & observations,
     ExecutionMetrics * metrics = nullptr)
-  : GaussianFilter(process, metrics), a_(size_, size_), projected_(size_, size_),
-    gain_residual_(size_, size_), delta_(size_)
+  : GaussianFilter(process, metrics), a_(tangent_size_, tangent_size_),
+    projected_(tangent_size_, tangent_size_), gain_residual_(tangent_size_, tangent_size_),
+    delta_(tangent_size_)
   {
     corrections_.reserve(observations.size());
     for (const auto& binding : observations) {
       validate_binding(binding);
-      corrections_.emplace_back(binding, size_);
+      corrections_.emplace_back(binding, space_);
     }
   }
 
@@ -64,7 +65,7 @@ public:
       return Status::invalid_input;
     }
     auto& work = corrections_[observation];
-    const auto status = correction_input(work.space.size(), work.input_size,
+    const auto status = correction_input(work.space, work.input_size,
       measurement, measurement_covariance, input, time);
     if (status != Status::ok) {
       return status;
@@ -83,10 +84,10 @@ public:
       for (Eigen::Index row = 0; row < work.space.size(); ++row) {
         const auto index = work.projection[static_cast<std::size_t>(row)];
         work.predicted(row) = state_(index);
-        work.pht.col(row) = covariance_.col(index);
+        work.pht.col(row) = covariance_.col(work.tangent_projection[static_cast<std::size_t>(row)]);
       }
       for (Eigen::Index row = 0; row < work.space.size(); ++row) {
-        work.s.row(row) = work.pht.row(work.projection[static_cast<std::size_t>(row)]);
+        work.s.row(row) = work.pht.row(work.tangent_projection[static_cast<std::size_t>(row)]);
       }
     }
     work.space.difference(work.predicted, measurement, work.innovation);
@@ -113,7 +114,7 @@ public:
     work.gain = work.gain_transpose.transpose();
     delta_.noalias() = work.gain * work.innovation;
     space_.retract(state_, delta_, next_state_);
-    if (work.projection.empty() || work.space.size() * 2 >= size_) {
+    if (work.projection.empty() || work.space.tangent_size() * 2 >= tangent_size_) {
       gain_residual_.setIdentity();
       product(gain_residual_, work.gain, work.h, true, -1.0);
       product(projected_, gain_residual_, covariance_);
@@ -122,23 +123,23 @@ public:
       // Multiply the sparse rows of M=I-KH directly: O(n*n*m), preserving
       // factored Joseph M*P*M' + K*R*K'. Form each 1-K diagonal first, rather
       // than cancelling it later by subtracting two covariance products.
-      for (Eigen::Index row = 0; row < size_; ++row) {
+      for (Eigen::Index row = 0; row < tangent_size_; ++row) {
         const auto self = work.inverse_projection[static_cast<std::size_t>(row)];
         projected_.row(row) = (self < 0 ? 1.0 : 1.0 - work.gain(row, self)) * covariance_.row(row);
         for (Eigen::Index index = 0; index < work.space.size(); ++index) {
           if (index != self) {
             projected_.row(row).noalias() -= work.gain(row, index) *
-              covariance_.row(work.projection[static_cast<std::size_t>(index)]);
+              covariance_.row(work.tangent_projection[static_cast<std::size_t>(index)]);
           }
         }
       }
-      for (Eigen::Index column = 0; column < size_; ++column) {
+      for (Eigen::Index column = 0; column < tangent_size_; ++column) {
         const auto self = work.inverse_projection[static_cast<std::size_t>(column)];
         next_covariance_.col(column) = (self < 0 ? 1.0 : 1.0 - work.gain(column, self)) * projected_.col(column);
         for (Eigen::Index index = 0; index < work.space.size(); ++index) {
           if (index != self) {
             next_covariance_.col(column).noalias() -= work.gain(column, index) *
-              projected_.col(work.projection[static_cast<std::size_t>(index)]);
+              projected_.col(work.tangent_projection[static_cast<std::size_t>(index)]);
           }
         }
       }
@@ -156,22 +157,28 @@ public:
 private:
   struct Correction
   {
-    Correction(const ObservationBinding& value, Eigen::Index state_size)
+    Correction(const ObservationBinding& value, const VectorSpace& state)
     : binding(value), space(value.model->observation_space()),
-      input_size(value.model->input_size()), predicted(space.size()), innovation(space.size()),
-      weighted(space.size()), h(space.size(), state_size), pht(state_size, space.size()),
-      s(space.size(), space.size()), ldlt(space.size()), gain(state_size, space.size()),
-      gain_transpose(space.size(), state_size), kr(state_size, space.size())
+      input_size(value.model->input_size()), predicted(space.size()),
+      innovation(space.tangent_size()), weighted(space.tangent_size()),
+      h(space.tangent_size(), state.tangent_size()), pht(state.tangent_size(), space.tangent_size()),
+      s(space.tangent_size(), space.tangent_size()), ldlt(space.tangent_size()),
+      gain(state.tangent_size(), space.tangent_size()),
+      gain_transpose(space.tangent_size(), state.tangent_size()),
+      kr(state.tangent_size(), space.tangent_size())
     {
+      const auto state_size = state.tangent_size();
       if (const auto* indices = value.model->state_projection()) {
         projection = *indices;
+        // Projected coordinates are scalars; covariance uses their tangent rows.
+        for (const auto index : projection) {tangent_projection.push_back(state.tangent_index(index));}
         // Wide projections retain Eigen's dense Joseph products; H is constant
         // and prepared once, rather than requested through the model API.
         h.setZero();
         inverse_projection.assign(static_cast<std::size_t>(state_size), -1);
         for (std::size_t row = 0; row < projection.size(); ++row) {
-          h(static_cast<Eigen::Index>(row), projection[row]) = 1.0;
-          inverse_projection[static_cast<std::size_t>(projection[row])] = static_cast<Eigen::Index>(row);
+          h(static_cast<Eigen::Index>(row), tangent_projection[row]) = 1.0;
+          inverse_projection[static_cast<std::size_t>(tangent_projection[row])] = static_cast<Eigen::Index>(row);
         }
       }
     }
@@ -183,7 +190,7 @@ private:
     Matrix h, pht, s;
     Eigen::LDLT<Matrix> ldlt;
     Matrix gain, gain_transpose, kr;
-    std::vector<Eigen::Index> projection, inverse_projection;
+    std::vector<Eigen::Index> projection, tangent_projection, inverse_projection;
   };
 
   Matrix a_, projected_, gain_residual_;

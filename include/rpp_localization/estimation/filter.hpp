@@ -30,7 +30,8 @@ class GaussianFilter
 public:
   struct Checkpoint
   {
-    explicit Checkpoint(Eigen::Index size) : state(size), covariance(size, size) {}
+    explicit Checkpoint(Eigen::Index size, Eigen::Index tangent = -1)
+    : state(size), covariance(tangent < 0 ? size : tangent, tangent < 0 ? size : tangent) {}
     virtual ~Checkpoint() = default;
     virtual bool copy_to(Checkpoint& output) const
     {
@@ -60,19 +61,19 @@ public:
   // Allocate checkpoints only during preparation. Algorithms with persistent
   // history override these hooks; callers never inspect algorithm-specific data.
   virtual std::unique_ptr<Checkpoint> make_checkpoint() const
-  {return std::make_unique<Checkpoint>(size_);}
+  {return std::make_unique<Checkpoint>(size_, tangent_size_);}
   bool save(Checkpoint& output) const
   {
-    if (output.state.size() != size_ || output.covariance.rows() != size_ ||
-      output.covariance.cols() != size_ || !save_history(output)) {return false;}
+    if (output.state.size() != size_ || output.covariance.rows() != tangent_size_ ||
+      output.covariance.cols() != tangent_size_ || !save_history(output)) {return false;}
     output.state = state_; output.covariance = covariance_;
     output.time = time_; output.initialized = initialized_;
     return true;
   }
   bool restore(const Checkpoint& input)
   {
-    if (input.state.size() != size_ || input.covariance.rows() != size_ ||
-      input.covariance.cols() != size_ || !restore_history(input)) {return false;}
+    if (input.state.size() != size_ || input.covariance.rows() != tangent_size_ ||
+      input.covariance.cols() != tangent_size_ || !restore_history(input)) {return false;}
     state_ = input.state; covariance_ = input.covariance;
     time_ = input.time; initialized_ = input.initialized;
     return true;
@@ -80,7 +81,7 @@ public:
 
   Status initialize(VectorIn state, MatrixIn covariance, TimeNs time)
   {
-    if (state.size() != size_ || !state.allFinite() || !covariance_values(covariance, size_)) {
+    if (state.size() != size_ || !state.allFinite() || !covariance_values(covariance, tangent_size_)) {
       return Status::invalid_input;
     }
     state_ = state;
@@ -109,14 +110,16 @@ public:
   // must provide coherent copies/output-pool snapshots, not retain these views.
   const Vector& state() const { return state_; }
   const Matrix& covariance() const { return covariance_; }
+  Eigen::Index tangent_size() const { return tangent_size_; }
   TimeNs time() const { return time_; }
   bool initialized() const { return initialized_; }
 
 protected:
   explicit GaussianFilter(const ProcessModel & process, ExecutionMetrics * metrics = nullptr)
   : process_(process), space_(process.state_space()), size_(space_.size()),
-    input_size_(process.input_size()), state_(size_), covariance_(size_, size_),
-    next_state_(size_), next_covariance_(size_, size_), metrics_(metrics)
+    tangent_size_(space_.tangent_size()), input_size_(process.input_size()), state_(size_),
+    covariance_(tangent_size_, tangent_size_), next_state_(size_),
+    next_covariance_(tangent_size_, tangent_size_), metrics_(metrics)
   {
     if (input_size_ < 0) {
       throw std::invalid_argument("Model input dimension cannot be negative");
@@ -171,14 +174,14 @@ protected:
       return Status::stale_input;
     }
     if (dt != time - time_ || input.size() != input_size_ || !input.allFinite() ||
-      !covariance_values(q, size_))
+      !covariance_values(q, tangent_size_))
     {
       return Status::invalid_input;
     }
     return Status::ok;
   }
 
-  Status correction_input(Eigen::Index size, Eigen::Index input_size, VectorIn measurement,
+  Status correction_input(const VectorSpace& space, Eigen::Index input_size, VectorIn measurement,
     MatrixIn r, VectorIn input, TimeNs time) const
   {
     if (!initialized_) {
@@ -186,9 +189,9 @@ protected:
     }
     // Corrections update the current posterior. Replay owners restore history
     // before calling the core; without replay, late data is fused at time_.
-    if (time > time_ || measurement.size() != size || !measurement.allFinite() ||
+    if (time > time_ || measurement.size() != space.size() || !measurement.allFinite() ||
       input.size() != input_size || !input.allFinite() ||
-      !covariance_values(r, size))
+      !covariance_values(r, space.tangent_size()))
     {
       return Status::invalid_input;
     }
@@ -204,13 +207,16 @@ protected:
     }
     if (const auto* indices = binding.model->state_projection()) {
       const auto& observed = binding.model->observation_space();
-      if (indices->size() != static_cast<std::size_t>(observed.size())) {
+      if (indices->size() != static_cast<std::size_t>(observed.size()) ||
+        observed.tangent_size() != observed.size()) {
         throw std::invalid_argument("State projection width does not match observation space");
       }
       std::vector<bool> used(static_cast<std::size_t>(size_), false);
       for (std::size_t row = 0; row < indices->size(); ++row) {
         const auto index = (*indices)[row];
-        if (index < 0 || index >= size_ || used[static_cast<std::size_t>(index)]) {
+        if (index < 0 || index >= size_ || used[static_cast<std::size_t>(index)] ||
+          space_.tangent_index(index) < 0)
+        {
           throw std::invalid_argument("State projection indices must be unique state coordinates");
         }
         used[static_cast<std::size_t>(index)] = true;
@@ -240,7 +246,7 @@ protected:
 
   bool valid_candidate() const
   {
-    return next_state_.allFinite() && covariance_values(next_covariance_, size_);
+    return next_state_.allFinite() && covariance_values(next_covariance_, tangent_size_);
   }
 
   void commit(TimeNs time)
@@ -253,6 +259,7 @@ protected:
   const ProcessModel& process_;
   VectorSpace space_;
   Eigen::Index size_;
+  Eigen::Index tangent_size_;
   Eigen::Index input_size_;
   Vector state_;
   Matrix covariance_;

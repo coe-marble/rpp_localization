@@ -1105,5 +1105,180 @@ TEST(Estimation, GatedLateSampleRestoresTheUnsplitPrediction)
   EXPECT_EQ(filter.time(), 20u);
 }
 
+
+// Quaternion xyzw at 0..3, position at 4..6: stored 7, tangent 6.
+class QuaternionProcess final : public e::ProcessModel
+{
+public:
+  QuaternionProcess() : space_(7, {}, {0}) {}
+  const e::VectorSpace& state_space() const override {return space_;}
+  Eigen::Index input_size() const override {return 0;}
+  bool predict(e::VectorIn state, e::VectorIn, e::TimeNs, e::TimeNs, e::TimeNs,
+    e::VectorOut next) const override {next = state; return true;}
+  bool linearize(e::VectorIn, e::VectorIn, e::TimeNs, e::TimeNs, e::TimeNs,
+    e::MatrixOut a) const override {a.setIdentity(); return true;}
+private:
+  e::VectorSpace space_;
+};
+
+// Observes the orientation quaternion; tangent Jacobian is identity.
+class AttitudeObservation final : public e::ObservationModel
+{
+public:
+  AttitudeObservation() : space_(4, {}, {0}) {}
+  Eigen::Index state_size() const override {return 7;}
+  Eigen::Index input_size() const override {return 0;}
+  const e::VectorSpace& observation_space() const override {return space_;}
+  bool observe(e::VectorIn state, e::VectorIn, e::TimeNs, e::TimeNs, e::VectorOut values) const override
+  {values = state.head<4>(); return true;}
+  bool jacobian(e::VectorIn, e::VectorIn, e::TimeNs, e::TimeNs, e::MatrixOut h) const override
+  {h.setZero(); h.leftCols<3>().setIdentity(); return true;}
+private:
+  e::VectorSpace space_;
+};
+
+e::Vector quaternion_state(const Eigen::Quaterniond& q, const Eigen::Vector3d& p)
+{
+  e::Vector state(7);
+  state << q.x(), q.y(), q.z(), q.w(), p;
+  return state;
+}
+
+TEST(TangentSpace, QuaternionBlocksMapStoredAndTangentCoordinates)
+{
+  const e::VectorSpace space(9, {8}, {2});
+  EXPECT_EQ(space.size(), 9);
+  EXPECT_EQ(space.tangent_size(), 8);
+  EXPECT_EQ(space.tangent_index(1), 1);
+  EXPECT_EQ(space.tangent_index(3), -1);
+  EXPECT_EQ(space.tangent_index(6), 5);
+  EXPECT_EQ(space.tangent_index(8), 7);
+  EXPECT_THROW(e::VectorSpace(5, {2}, {0}), std::invalid_argument);
+  EXPECT_THROW(e::VectorSpace(5, {}, {2}), std::invalid_argument);
+
+  const Eigen::Quaterniond origin(Eigen::AngleAxisd(2.9, Eigen::Vector3d(1, 2, 3).normalized()));
+  const e::Vector a = quaternion_state(origin, Eigen::Vector3d(1, 2, 3));
+  e::Vector delta(6), next(7), back(6);
+  delta << 0.3, -0.2, 0.5, 0.1, 0.2, 0.3;
+  const e::VectorSpace pose(7, {}, {0});
+  pose.retract(a, delta, next);
+  EXPECT_NEAR(next.head<4>().norm(), 1.0, 1e-12);
+  pose.difference(a, next, back);
+  EXPECT_LT((back - delta).norm(), 1e-12);
+  // Body-frame increment: target = origin * Exp(delta).
+  const Eigen::Quaterniond expected = origin * Eigen::Quaterniond(Eigen::AngleAxisd(
+    delta.head<3>().norm(), delta.head<3>().normalized()));
+  EXPECT_LT((next.head<4>() - expected.coeffs()).norm(), 1e-12);
+  // q and -q are the same orientation.
+  e::Vector flipped = a; flipped.head<4>() *= -1.0;
+  pose.difference(a, flipped, back);
+  EXPECT_LT(back.norm(), 1e-12);
+}
+
+TEST(TangentSpace, MeanAveragesQuaternionIncrementsAroundTheCenter)
+{
+  const e::VectorSpace pose(7, {}, {0});
+  const Eigen::Quaterniond center(Eigen::AngleAxisd(3.0, Eigen::Vector3d::UnitZ()));
+  e::Matrix points(7, 3);
+  e::Vector delta = e::Vector::Zero(6);
+  points.col(0) = quaternion_state(center, Eigen::Vector3d::Zero());
+  delta(2) = 0.4; pose.perturb(points.col(0), delta, points.col(1));
+  pose.perturb(points.col(0), delta, points.col(2), -1.0);
+  e::Vector mean(7), back(6);
+  pose.mean(points, e::Vector::Constant(3, 1.0 / 3.0), mean);
+  pose.difference(points.col(0), mean, back);
+  EXPECT_LT(back.norm(), 1e-12);
+}
+
+TEST(TangentSpace, EkfAndUkfCovarianceUsesTheTangentWidth)
+{
+  QuaternionProcess process;
+  AttitudeObservation attitude;
+  e::StateSubsetObservation position(process.state_space(), {4, 5, 6});
+  const std::vector<e::ObservationBinding> bindings{{&attitude, 1e9}, {&position, 1e9}};
+  e::Ekf ekf(process, bindings);
+  e::Ukf ukf(process, bindings);
+  const Eigen::Quaterniond origin(Eigen::AngleAxisd(0.7, Eigen::Vector3d(0, 1, 1).normalized()));
+  const e::Vector state = quaternion_state(origin, Eigen::Vector3d(1, -2, 3));
+  e::Matrix p = 0.04 * e::Matrix::Identity(6, 6);
+  p(0, 3) = p(3, 0) = 0.01;
+  const e::Matrix q = 1e-4 * e::Matrix::Identity(6, 6);
+  const e::Vector empty;
+  for (e::GaussianFilter* filter : {static_cast<e::GaussianFilter*>(&ekf), static_cast<e::GaussianFilter*>(&ukf)}) {
+    ASSERT_EQ(filter->tangent_size(), 6);
+    EXPECT_EQ(filter->initialize(state, e::Matrix::Identity(7, 7), 0), e::Status::invalid_input);
+    ASSERT_EQ(filter->initialize(state, p, 0), e::Status::ok);
+    {
+      NoAllocations guard;
+      ASSERT_EQ(filter->predict(empty, q, 10, 10), e::Status::ok);
+      EXPECT_EQ(allocations, 0u);
+    }
+    EXPECT_LT((filter->covariance() - (p + q)).norm(), 1e-9);
+    e::Vector back(6);
+    process.state_space().difference(state, filter->state(), back);
+    EXPECT_LT(back.norm(), 1e-9);
+  }
+  // A small attitude residual updates the rotation and, through the correlation, x.
+  e::Vector rotation = e::Vector::Zero(6);
+  rotation(0) = 0.02;
+  e::Vector measured(7);
+  process.state_space().retract(state, rotation, measured);
+  const e::Matrix r = 0.04 * e::Matrix::Identity(3, 3);
+  const e::Matrix before = p + q;
+  const e::Matrix gain = before.leftCols<3>() * (before.topLeftCorner<3, 3>() + r).inverse();
+  const e::Vector expected = gain * rotation.head<3>();
+  for (e::GaussianFilter* filter : {static_cast<e::GaussianFilter*>(&ekf), static_cast<e::GaussianFilter*>(&ukf)}) {
+    const e::Vector prior = filter->state();
+    {
+      NoAllocations guard;
+      ASSERT_EQ(filter->correct(0, measured.head<4>(), r, empty, 10), e::Status::ok);
+      EXPECT_EQ(allocations, 0u);
+    }
+    e::Vector step(6);
+    process.state_space().difference(prior, filter->state(), step);
+    // Sigma points see second-order rotation terms.
+    EXPECT_LT((step - expected).norm(), filter == &ukf ? 1e-4 : 1e-9);
+    EXPECT_NEAR(filter->state().head<4>().norm(), 1.0, 1e-12);
+  }
+  // Scalar projections after a quaternion block use the shifted tangent rows.
+  for (e::GaussianFilter* filter : {static_cast<e::GaussianFilter*>(&ekf), static_cast<e::GaussianFilter*>(&ukf)}) {
+    const e::Vector prior = filter->state();
+    const e::Matrix covariance = filter->covariance();
+    const e::Vector target = prior.tail<3>() + Eigen::Vector3d(0.1, 0.0, 0.0);
+    ASSERT_EQ(filter->correct(1, target, 0.04 * e::Matrix::Identity(3, 3), empty, 10), e::Status::ok);
+    const double k = covariance(3, 3) / (covariance(3, 3) + 0.04);
+    EXPECT_NEAR(filter->state()(4) - prior(4), 0.1 * k, 1e-6);
+  }
+}
+
+TEST(TangentSpace, ReplayStoresTangentMeasurementCovariance)
+{
+  QuaternionProcess process;
+  AttitudeObservation attitude;
+  const std::vector<e::ObservationBinding> bindings{{&attitude, 1e9}};
+  e::Ekf filter(process, bindings);
+  e::Replay replay(filter, bindings, 0, 8);
+  const e::Vector state = quaternion_state(Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero());
+  ASSERT_EQ(filter.initialize(state, 0.04 * e::Matrix::Identity(6, 6), 0), e::Status::ok);
+  replay.reset();
+  const e::Vector empty;
+  const e::Matrix q = 1e-4 * e::Matrix::Identity(6, 6);
+  ASSERT_EQ(replay.predict(empty, q, 10, 10, 0), e::Status::ok);
+  e::Vector measured = state;
+  e::Vector rotation = e::Vector::Zero(6); rotation(2) = 0.05;
+  process.state_space().retract(state, rotation, measured);
+  const e::Matrix r = 0.04 * e::Matrix::Identity(3, 3);
+  EXPECT_EQ(replay.correct(0, measured.head<4>(), e::Matrix::Identity(4, 4), empty, 10, 0),
+    e::Status::invalid_input);
+  ASSERT_EQ(replay.correct(0, measured.head<4>(), r, empty, 10, 0), e::Status::ok);
+  const e::Vector after_live = filter.state();
+  ASSERT_EQ(replay.predict(empty, q, 20, 10, 0), e::Status::ok);
+  // A late attitude sample replays with its tangent covariance.
+  ASSERT_EQ(replay.correct(0, measured.head<4>(), r, empty, 10, 0), e::Status::ok);
+  EXPECT_NEAR(filter.state().head<4>().norm(), 1.0, 1e-12);
+  EXPECT_EQ(filter.time(), 20u);
+  EXPECT_NE((filter.state() - after_live).norm(), 0.0);
+}
+
 }  // namespace
 }  // namespace rpp_localization::test
