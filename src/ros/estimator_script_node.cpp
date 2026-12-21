@@ -76,6 +76,8 @@ EstimatorScriptNode::EstimatorScriptNode(const rclcpp::NodeOptions& options, Est
     throw std::invalid_argument("Invalid localization input_timeout_sec or sensor_timeout");
   }
   input_timeout_ = static_cast<std::uint64_t>(input_timeout * 1e9);
+  input_sources_ = h::parameter(*this, "input_sources", std::vector<std::string>{});
+  predict_on_input_ = h::parameter(*this, "predict_on_input", false);
   sensor_timeout_ = static_cast<std::uint64_t>(sensor_timeout * 1e9);
   prepare();
   prepare_measurement_sources(activate_on_start_);
@@ -259,7 +261,8 @@ void EstimatorScriptNode::prepare()
   script_->assemble_estimator_covariance("process_noise_density", 0.0, density_);
   q_.resize(square); input_.resize(script_->input_layout().size()); prediction_input_.resize(input_.size());
   for (std::size_t index = 0; index < input_.size(); ++index) {input_[index] = 0.0;}
-  input_ready_ = input_.empty(); input_time_ = input_dt_ = 0;
+  input_seen_.assign(input_.size(), false);
+  clear_input();
   pending_measurements_.clear();
   ports_.clear(); ports_.reserve(script_->measurement_layouts().size());
   ++revision_;
@@ -444,13 +447,31 @@ std::uint8_t EstimatorScriptNode::predict_to(std::uint64_t time)
   return code;
 }
 
+void EstimatorScriptNode::clear_input()
+{
+  input_seen_.assign(input_.size(), false);
+  input_ready_ = input_.empty(); input_time_ = input_dt_ = 0;
+}
+
 std::uint8_t EstimatorScriptNode::process(const Event& event)
 {
   if (event.epoch != epoch_) {return c::CODE_STALE_INPUT;}
   if (event.kind == EventKind::Input) {
-    if (input_ready_ && !input_.empty() && event.time <= input_time_) {return c::CODE_STALE_INPUT;}
-    for (std::size_t index = 0; index < event.width; ++index) {input_[index] = event.values[index];}
-    input_time_ = event.time; input_dt_ = event.input_dt; input_ready_ = true; return c::CODE_OK;
+    // Split sources share a stamp, so only an older sample is stale.
+    if (input_ready_ && !input_.empty() && event.time < input_time_) {return c::CODE_STALE_INPUT;}
+    if (predict_on_input_ && input_ready_ && initialized_ && enabled_ && script_->is_active() &&
+      event.time > time_)
+    {
+      const auto code = predict_to(event.time);
+      if (!h::success(code)) {return code;}
+    }
+    // NaN marks a field this source does not provide.
+    bool ready = true;
+    for (std::size_t index = 0; index < event.width; ++index) {
+      if (std::isfinite(event.values[index])) {input_[index] = event.values[index]; input_seen_[index] = true;}
+      ready = ready && input_seen_[index];
+    }
+    input_time_ = event.time; input_dt_ = event.input_dt; input_ready_ = ready; return c::CODE_OK;
   }
   if (!enabled_ || !configured_ || !initialized_ || !script_->is_active()) {return c::CODE_NOT_READY;}
   if (event.kind == EventKind::Prediction) {
@@ -677,7 +698,7 @@ void EstimatorScriptNode::reset(const rpp_ros_interfaces::srv::ResetEstimate::Re
     replay_estimate_pending_ = false;
     if (!preserve_enable) {enabled_ = request.activate;}
     incoming_.reset(); outgoing_.reset(); ++epoch_;
-    input_ready_ = input_.empty(); input_time_ = input_dt_ = 0;
+    clear_input();
     for (std::size_t index = 0; index < reset_state_.size(); ++index) {worker_estimate_.state[index] = reset_state_[index];}
     for (std::size_t index = 0; index < reset_covariance_.size(); ++index) {worker_estimate_.covariance[index] = reset_covariance_[index];}
     if (request.activate) {capture_estimate(response.status, false);}
@@ -778,7 +799,7 @@ void EstimatorScriptNode::tick()
       if (!h::success(code)) {status(code, "Clock-reset initialization failed"); return;}
       initialized_ = ports_.empty(); primed_ = false; time_ = time;
       replay_estimate_pending_ = false;
-      input_ready_ = input_.empty(); input_time_ = input_dt_ = 0;
+      clear_input();
       for (std::size_t index = 0; index < initial_state_.size(); ++index) {worker_estimate_.state[index] = initial_state_[index];}
       for (std::size_t index = 0; index < initial_covariance_.size(); ++index) {worker_estimate_.covariance[index] = initial_covariance_[index];}
       epoch_start_ = time;

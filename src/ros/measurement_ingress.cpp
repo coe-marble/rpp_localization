@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace rpp_localization
 {
 namespace c = rpp_interfaces::contract;
 namespace h = ros_helpers;
+constexpr auto unused_input = std::numeric_limits<std::size_t>::max();
 
 void EstimatorScriptNode::prepare_measurement_sources(bool activate)
 {
@@ -26,6 +28,27 @@ void EstimatorScriptNode::prepare_measurement_sources(bool activate)
     binding.instance_id = component.instance_id;
     binding.layout = rpp_interfaces::FieldLayout(source->getDesc().as_struct().fields);
     if (binding.layout.fields().empty()) {continue;}  // A disabled topic has no route.
+    if (std::find(input_sources_.begin(), input_sources_.end(), binding.name) != input_sources_.end()) {
+      const auto & input = input_layout();
+      // A source may provide part of the input, for example one IMU channel.
+      binding.input_route.clear();
+      for (const auto & field : input.fields()) {
+        const auto source = rpp_interfaces::find_field(binding.layout, field.name);
+        binding.input_route.push_back(source ? *source : unused_input);
+      }
+      if (std::all_of(binding.input_route.begin(), binding.input_route.end(),
+        [](auto index) {return index == unused_input;}))
+      {
+        RCLCPP_ERROR(get_logger(), "Input source '%s' provides no estimator input field", binding.name.c_str());
+        continue;
+      }
+      binding.input = true;
+      measurement_sources_.push_back(std::move(binding));
+      if (activate && !child.is_active()) {
+        runtime_->activate_component("signal_source", component.name).require_success("Activate input source");
+      }
+      continue;
+    }
     const auto& layouts = measurement_layouts();
     for (std::size_t port = 0; port < layouts.size(); ++port) {
       const auto & destination = layouts[port];
@@ -139,7 +162,8 @@ void EstimatorScriptNode::poll_measurements()
 std::uint8_t EstimatorScriptNode::submit_pending_measurement(PendingMeasurement& sample)
 {
   if (!sample.source) {return submit_measurement_target(sample, nullptr);}
-  const auto & binding = measurement_sources_[*sample.source];
+  auto & binding = measurement_sources_[*sample.source];
+  if (binding.input) {return submit_source_input(sample, binding);}
   for (; sample.next_target < binding.targets.size(); ++sample.next_target) {
     const auto code = submit_measurement_target(sample, &binding.targets[sample.next_target]);
     if (code == c::CODE_BUDGET_EXCEEDED) {return code;}
@@ -186,6 +210,37 @@ std::uint8_t EstimatorScriptNode::submit_measurement_target(const PendingMeasure
   event->dt = event->input_dt = 0;
   event->width = sample.values.size();
   event->square = sample.covariance.size();
+  commit_event(*event);
+  return c::CODE_OK;
+}
+
+std::uint8_t EstimatorScriptNode::submit_source_input(const PendingMeasurement& sample,
+  MeasurementSourceBinding& binding)
+{
+  if (sample.time < epoch_start_) {return c::CODE_STALE_INPUT;}
+  auto* event = incoming_.write();
+  if (!event) {return c::CODE_BUDGET_EXCEEDED;}
+  const auto & ranges = binding.layout.ranges();
+  std::size_t column = 0;
+  for (const auto field : binding.input_route) {
+    const auto width = field == unused_input ? input_layout().ranges()[column].size : ranges[field].size;
+    for (std::size_t axis = 0; axis < width; ++axis) {
+      event->values[input_layout().ranges()[column].offset + axis] = field == unused_input ?
+        std::numeric_limits<double>::quiet_NaN() : sample.values[ranges[field].offset + axis];
+    }
+    ++column;
+  }
+  // Sample spacing of this source; zero for its first sample.
+  const auto input_dt = binding.last_input && sample.time > binding.last_input ? sample.time - binding.last_input : 0;
+  binding.last_input = sample.time;
+  event->kind = EventKind::Input;
+  event->index = 0;
+  event->epoch = epoch_;
+  event->time = sample.time;
+  event->dt = 0;
+  event->input_dt = input_dt;
+  event->width = input_layout().size();
+  event->square = 0;
   commit_event(*event);
   return c::CODE_OK;
 }
