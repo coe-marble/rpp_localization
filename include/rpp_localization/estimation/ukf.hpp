@@ -31,13 +31,14 @@ public:
   Ukf(
     const ProcessModel & process, const std::vector<ObservationBinding> & observations,
     UkfOptions options = {}, ExecutionMetrics * metrics = nullptr)
-  : GaussianFilter(process, metrics), options_(options), count_(2 * size_ + 1),
+  : GaussianFilter(process, metrics), options_(options), count_(2 * tangent_size_ + 1),
     weights_(count_), covariance_weights_(count_), sigma_(size_, count_),
     projected_sigma_(size_, count_), retained_sigma_(size_, count_),
-    scaled_covariance_(size_, size_), root_(size_, size_), llt_(size_), delta_(size_)
+    scaled_covariance_(tangent_size_, tangent_size_), root_(tangent_size_, tangent_size_),
+    llt_(tangent_size_), delta_(tangent_size_)
   {
-    const double lambda = options.alpha * options.alpha * (size_ + options.kappa) - size_;
-    scale_ = size_ + lambda;
+    const double lambda = options.alpha * options.alpha * (tangent_size_ + options.kappa) - tangent_size_;
+    scale_ = tangent_size_ + lambda;
     if (!std::isfinite(options.alpha) || options.alpha <= 0.0 || !std::isfinite(options.kappa) ||
       !std::isfinite(options.beta) || !std::isfinite(scale_) ||
       scale_ <= std::numeric_limits<double>::min())
@@ -54,7 +55,7 @@ public:
     corrections_.reserve(observations.size());
     for (const auto& binding : observations) {
       validate_binding(binding);
-      corrections_.emplace_back(binding, size_, count_);
+      corrections_.emplace_back(binding, tangent_size_, count_);
     }
   }
 
@@ -106,7 +107,7 @@ public:
       return Status::invalid_input;
     }
     auto& work = corrections_[observation];
-    const auto status = correction_input(work.space.size(), work.input_size,
+    const auto status = correction_input(work.space, work.input_size,
       measurement, measurement_covariance, input, time);
     if (status != Status::ok) {
       return status;
@@ -185,7 +186,8 @@ public:
 private:
   struct UkfCheckpoint final : Checkpoint
   {
-    explicit UkfCheckpoint(Eigen::Index n) : Checkpoint(n), retained(n, 2 * n + 1) {}
+    UkfCheckpoint(Eigen::Index n, Eigen::Index tangent)
+    : Checkpoint(n, tangent), retained(n, 2 * tangent + 1) {}
     bool copy_to(Checkpoint& output) const override
     {
       auto* target = dynamic_cast<UkfCheckpoint*>(&output);
@@ -200,7 +202,7 @@ private:
   };
 public:
   std::unique_ptr<Checkpoint> make_checkpoint() const override
-  {return std::make_unique<UkfCheckpoint>(size_);}
+  {return std::make_unique<UkfCheckpoint>(size_, tangent_size_);}
 private:
   bool save_history(Checkpoint& output) const override
   {
@@ -227,7 +229,7 @@ private:
     scaled_covariance_ = scale_ * covariance_;
     // Larger Eigen blocked LLT paths can allocate temporary packing storage.
     // The prepared unblocked path below also supports semidefinite covariance.
-    const bool small = size_ <= 32;
+    const bool small = tangent_size_ <= 32;
     if (small) {llt_.compute(scaled_covariance_);}
     if (small && llt_.info() == Eigen::Success) {
       root_ = llt_.matrixL();
@@ -237,7 +239,7 @@ private:
       root_.setZero();
       const double tolerance = 64.0 * std::numeric_limits<double>::epsilon() *
         std::max(scaled_covariance_.cwiseAbs().maxCoeff(), std::numeric_limits<double>::min());
-      for (Eigen::Index row = 0; row < size_; ++row) {
+      for (Eigen::Index row = 0; row < tangent_size_; ++row) {
         for (Eigen::Index column = 0; column <= row; ++column) {
           double value = scaled_covariance_(row, column);
           for (Eigen::Index index = 0; index < column; ++index) {
@@ -257,10 +259,10 @@ private:
       }
     }
     sigma_.col(0) = state_;
-    for (Eigen::Index axis = 0; axis < size_; ++axis) {
+    for (Eigen::Index axis = 0; axis < tangent_size_; ++axis) {
       // Keep sigma coordinates unwrapped; residuals and means handle angles.
-      sigma_.col(axis + 1) = state_ + root_.col(axis);
-      sigma_.col(axis + 1 + size_) = state_ - root_.col(axis);
+      space_.perturb(state_, root_.col(axis), sigma_.col(axis + 1));
+      space_.perturb(state_, root_.col(axis), sigma_.col(axis + 1 + tangent_size_), -1.0);
     }
     return sigma_.allFinite();
   }
@@ -269,10 +271,12 @@ private:
   {
     Correction(const ObservationBinding& value, Eigen::Index n, Eigen::Index count)
     : binding(value), space(value.model->observation_space()), input_size(value.model->input_size()),
-      sigma(space.size(), count), predicted(space.size()), difference(space.size()),
-      innovation(space.size()), weighted(space.size()), predicted_covariance(space.size(), space.size()),
-      cross_covariance(n, space.size()), s(space.size(), space.size()), ldlt(space.size()),
-      gain(n, space.size()), gain_transpose(space.size(), n), gain_covariance(n, space.size())
+      sigma(space.size(), count), predicted(space.size()), difference(space.tangent_size()),
+      innovation(space.tangent_size()), weighted(space.tangent_size()),
+      predicted_covariance(space.tangent_size(), space.tangent_size()),
+      cross_covariance(n, space.tangent_size()), s(space.tangent_size(), space.tangent_size()),
+      ldlt(space.tangent_size()), gain(n, space.tangent_size()), gain_transpose(space.tangent_size(), n),
+      gain_covariance(n, space.tangent_size())
     {
       if (const auto* indices = value.model->state_projection()) {projection = *indices;}
     }
