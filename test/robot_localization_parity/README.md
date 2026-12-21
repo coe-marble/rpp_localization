@@ -45,7 +45,7 @@ their results.
 
 | Variable | Meaning |
 | --- | --- |
-| `PARITY_CASES` | Comma-separated bag/filter pairs; unset runs all six cases. |
+| `PARITY_CASES` | Comma-separated bag/filter pairs (`ekf`, `ukf`, `inekf`); unset runs the six EKF and UKF cases. |
 | `PARITY_BAG_RATE` | Playback speed; defaults to 1.0. |
 | `PARITY_CLOCK_HZ` | Bag clock publication rate; defaults to 1000. |
 | `PARITY_RL_REPLAY` | 1 enables replay in RPP and robot_localization; 0 disables both. Defaults to 0. |
@@ -100,6 +100,25 @@ and lifecycle operations cancel pending work while execution is paused.
 Late measurements then correct the current posterior without another prediction
 or moving filter time backwards, matching robot_localization with smoothing off.
 The late-measurement counter includes these corrections even with replay disabled.
+
+## InEKF case
+
+`inekf` runs the invariant EKF beside robot_localization's EKF with the bag's
+EKF configuration. The InEKF uses its own sensors: IMU roll/pitch/yaw as a
+measurement, IMU rates and acceleration as prediction input with gravity kept,
+odometry body velocity, and odometry height where the upstream EKF uses it
+(test3). It keeps its default noise.
+
+It is a different filter, so it is checked against robot_localization's EKF
+with wider limits: 0.5 m position RMS and 2 degrees yaw RMS. The upstream end
+point is that EKF's result rather than ground truth, so the InEKF's error there
+is recorded, not asserted.
+
+```bash
+PARITY_RL_REPLAY=1 PARITY_CASES=test1:inekf,test2:inekf,test3:inekf \
+  colcon test --packages-select rpp_localization \
+    --ctest-args -R robot_localization_parity --output-on-failure
+```
 
 ## Reading the metrics
 

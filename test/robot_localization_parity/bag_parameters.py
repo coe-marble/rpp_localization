@@ -29,12 +29,25 @@ def upstream_parameters(bag: str, filter_type: str) -> tuple[dict, dict]:
             pose_parameters["ros__parameters"])
 
 
-def workspace(installed_share: Path, destination: Path, upstream: dict, *, replay: bool) -> str:
+def inertial_axes(odometry: list) -> tuple[list, list]:
+    """InEKF sensors: odometry body velocity and height if fused upstream, IMU attitude, rates and acceleration."""
+    odometry_axes = [False] * 15
+    for axis in (6, 7, 8):
+        odometry_axes[axis] = True
+    odometry_axes[2] = bool(odometry[2])
+    imu_axes = [False] * 3 + [True] * 3 + [False] * 3 + [True] * 6
+    return odometry_axes, imu_axes
+
+
+def workspace(installed_share: Path, destination: Path, upstream: dict, *, replay: bool,
+              inertial: bool = False) -> str:
     """Use temporary parameters; leave installed/source workspaces untouched."""
     odometry = upstream.get("odom0_config", [False] * 15)
     imu = upstream.get("imu0_config", [False] * 15)
     if len(odometry) != 15 or len(imu) != 15:
         raise ValueError("Bag sensor configurations must have fifteen axes")
+    if inertial:
+        odometry, imu = inertial_axes(odometry)
     for prefix in ("odom", "imu", "pose", "twist"):
         if any(key.startswith(prefix) and key[len(prefix):].isdigit() and key != prefix + "0"
                for key in upstream):
@@ -58,7 +71,7 @@ def workspace(installed_share: Path, destination: Path, upstream: dict, *, repla
         overrides = {}
         if plugin.endswith("::Ukf"):
             overrides.update({name: upstream[name] for name in ("alpha", "kappa", "beta") if name in upstream})
-        if plugin == "rpp_localization::NavigationModel":
+        if plugin in ("rpp_localization::NavigationModel", "rpp_localization::InertialModel"):
             overrides.update(world_frame=world, body_frame=body)
         if plugin.startswith("rpp_ros2::") and plugin.endswith("MeasurementSource"):
             overrides.update(world_frame=world, body_frame=body, two_d_mode=two_d)
@@ -71,8 +84,11 @@ def workspace(installed_share: Path, destination: Path, upstream: dict, *, repla
         if plugin == "rpp_ros2::RosImuMeasurementSource":
             overrides.update(
                 axes=imu, imu_world_frame=world,
-                remove_gravity=upstream.get("imu0_remove_gravitational_acceleration", False),
+                # The InEKF integrates specific force, gravity included.
+                remove_gravity=not inertial and upstream.get("imu0_remove_gravitational_acceleration", False),
             )
+        if plugin.endswith("::InEkf"):
+            overrides["history_capacity"] = 512 if replay else 0
         if plugin.endswith(("::Ekf", "::Ukf")):
             # History lives in the persisted plugin profile; zero also disables the spare.
             overrides["history_capacity"] = 512 if replay else 0
@@ -84,7 +100,7 @@ def workspace(installed_share: Path, destination: Path, upstream: dict, *, repla
                 if source in upstream:
                     overrides[target] = upstream[source]
         text = path.read_text()
-        if plugin.endswith(("::Ekf", "::Ukf")):
+        if plugin.endswith(("::Ekf", "::Ukf", "::InEkf")):
             # The sample measurement fields declare literal map/base_link frames.
             # Match both the model and observation descriptors to the bag case.
             text += (
@@ -120,10 +136,13 @@ def validate_workspace(rpp_workspace: str, script_name: str, configuration: str)
 def localization_parameters(upstream: dict, rpp_workspace: str, filter_type: str) -> dict:
     """Translate the ROS clock, scheduling, and transport settings."""
     frequency = upstream.get("frequency", 30.0)
-    return {
+    inertial = filter_type == "inekf"
+    extra = {"input_sources": ["ImuAngularVelocity", "ImuAcceleration"],
+             "predict_on_input": True} if inertial else {}
+    return extra | {
         "use_sim_time": upstream.get("use_sim_time", True),
         "script_library": "rpp_localization", "script_name": "navigation_estimation",
-        "configuration": filter_type + ("_2d" if upstream.get("two_d_mode", False) else ""),
+        "configuration": filter_type + ("_2d" if upstream.get("two_d_mode", False) and not inertial else ""),
         "rpp_workspace": rpp_workspace,
         "activate_on_start": True, "expose_navigation_topics": True,
         "frequency": frequency, "publish_frequency": frequency,
