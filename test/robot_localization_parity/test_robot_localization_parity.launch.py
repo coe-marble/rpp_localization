@@ -51,13 +51,16 @@ _REPLAY_PARAMETERS = {"smooth_lagged_data": _REPLAY_ENABLED,
                       "history_length": 1.0 if _REPLAY_ENABLED else 0.0}
 
 # Accuracy limits apply independently of replay mode and instrumentation.
-_POSITION_RMS_LIMIT_M = {"ekf": 0.02, "ukf": 0.3}
-_YAW_RMS_LIMIT_DEG = {"ekf": 0.1, "ukf": 1.0}
-_CASES = [(bag, filter_type) for bag in ("test1", "test2", "test3") for filter_type in ("ekf", "ukf")]
+# The InEKF is a different filter; it is compared with robot_localization's EKF.
+_POSITION_RMS_LIMIT_M = {"ekf": 0.02, "ukf": 0.3, "inekf": 0.5}
+_YAW_RMS_LIMIT_DEG = {"ekf": 0.1, "ukf": 1.0, "inekf": 2.0}
+_BAGS = ("test1", "test2", "test3")
+_CASES = [(bag, filter_type) for bag in _BAGS for filter_type in ("ekf", "ukf")]
 if os.environ.get("PARITY_CASES"):
     requested = [tuple(case.split(":")) for case in os.environ["PARITY_CASES"].split(",")]
-    if not requested or any(case not in _CASES for case in requested):
-        raise ValueError("PARITY_CASES must select test1/test2/test3 with ekf/ukf")
+    if not requested or any(len(case) != 2 or case[0] not in _BAGS or case[1] not in _POSITION_RMS_LIMIT_M
+                            for case in requested):
+        raise ValueError("PARITY_CASES must select test1/test2/test3 with ekf/ukf/inekf")
     _CASES = requested
 
 
@@ -86,7 +89,8 @@ def _worker_metrics_environment() -> dict[str, str]:
 # Set the marker before parametrization copies it to each case's launch fixture.
 @launch_testing.markers.keep_alive
 def generate_test_description(bag, filter_type):
-    upstream, pose = bag_parameters.upstream_parameters(bag, filter_type)
+    reference_filter = "ekf" if filter_type == "inekf" else filter_type
+    upstream, pose = bag_parameters.upstream_parameters(bag, reference_filter)
     expected = tuple(pose[name] for name in ("final_x", "final_y", "final_z"))
     if bag == "test1" and _robot_localization_version() < (3, 11):
         # Skip before launching clock-waiting nodes: shutdown during startup can
@@ -101,7 +105,7 @@ def generate_test_description(bag, filter_type):
     temporary = Path(tempfile.mkdtemp(prefix="rpp_bag_benchmark_"))
     workspace = bag_parameters.workspace(
         Path(get_package_share_directory("rpp_localization")), temporary / "workspace", upstream,
-        replay=_REPLAY_ENABLED)
+        replay=_REPLAY_ENABLED, inertial=filter_type == "inekf")
     localization_parameters = bag_parameters.localization_parameters(upstream, workspace, filter_type)
     localization_parameters["replay_execution"] = _REPLAY_EXECUTION
     localization_parameters["benchmark.enabled"] = _PROFILE
@@ -112,7 +116,7 @@ def generate_test_description(bag, filter_type):
         shutil.rmtree(temporary, ignore_errors=True)
         raise
     reference_arguments = dict(
-        package="robot_localization", executable=f"{filter_type}_node",
+        package="robot_localization", executable=f"{reference_filter}_node",
         name="filter", namespace="robot_localization",
         parameters=[parameters], output="log")
     reference = (LifecycleNode(autostart=True, **reference_arguments)
@@ -267,7 +271,10 @@ class TestRobotLocalizationParity(unittest.TestCase):
             self.assertIn(name, usage["processes"], f"No launch PID was recorded for {name}")
             self.assertTrue(usage["processes"][name]["running_at_end"], f"{name} stopped during playback")
             self.assertFalse(usage["processes"][name]["started_after_playback"], f"{name} started after playback")
-            self.assertLess(result[name]["final_error_m"], tolerance, name)
+            # The upstream end point is robot_localization's EKF result, not ground truth;
+            # the InEKF records its error there and is checked against that EKF below.
+            if filter_type != "inekf" or name == "robot_localization":
+                self.assertLess(result[name]["final_error_m"], tolerance, name)
         difference = result["difference"]
         self.assertIsNotNone(difference, "Tracks have no overlapping samples")
         self.assertLess(difference["position_rms_m"], _POSITION_RMS_LIMIT_M[filter_type])
